@@ -353,7 +353,7 @@ fn maker_call_facts(maker_bytes: &[u8], indexer_url: &str) -> Result<CallFacts, 
     let Transaction::Standard(base) = &tx else {
         return Err(not_standard());
     };
-    crate::balance_tx::establish_call_facts(base.actions(), indexer_url)
+    crate::balance_tx::establish_call_facts(base, indexer_url)
 }
 
 /// A sealed-maker merge decided before the policy seam: the maker's sealed bytes, the taker's

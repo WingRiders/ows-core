@@ -1224,20 +1224,19 @@ fn scan_shielded_inflow<P: midnight_storage::Storable<InMemoryDB>>(
 }
 
 /// What the wallet establishes about the calls of a transaction it is asked to complete, for the
-/// policy pass: the verifier key each called contract holds on chain.
-pub(crate) fn establish_call_facts<P>(
-    actions: impl Iterator<
-        Item = (
-            u16,
-            midnight_ledger::structure::ContractAction<P, InMemoryDB>,
-        ),
-    >,
+/// policy pass: the verifier key each called contract holds on chain — refusing a call whose proof
+/// does not verify against that key, since the policy would be judging a key the transaction could
+/// only land under after the contract replaced it.
+pub(crate) fn establish_call_facts<S, B>(
+    tx: &StandardTransaction<S, ProofMarker, B, InMemoryDB>,
     indexer_url: &str,
 ) -> Result<CallFacts, std::io::Error>
 where
-    P: ProofKind<InMemoryDB>,
+    S: midnight_ledger::structure::SignatureKind<InMemoryDB>,
+    B: midnight_storage::Storable<InMemoryDB>
+        + midnight_ledger::structure::PedersenDowngradeable<InMemoryDB>,
 {
-    let actions: Vec<_> = actions.collect();
+    let actions: Vec<_> = tx.actions().collect();
     let addresses: BTreeSet<_> = actions
         .iter()
         .filter_map(|(_, action)| match action {
@@ -1245,15 +1244,15 @@ where
             _ => None,
         })
         .collect();
-    let operation_keys = if addresses.is_empty() {
+    let operations = if addresses.is_empty() {
         BTreeMap::new()
     } else {
-        crate::block_on(crate::contracts::fetch_operation_keys(
-            indexer_url,
-            &addresses,
-        ))?
+        crate::block_on(crate::contracts::fetch_operations(indexer_url, &addresses))?
     };
-    Ok(CallFacts { operation_keys })
+    crate::contracts::verify_call_proofs(tx, &operations)?;
+    Ok(CallFacts {
+        operation_keys: crate::contracts::operation_keys(&operations)?,
+    })
 }
 
 /// The wallet-relative effects authorizing a plan will have, grouped by the transaction segment they
@@ -1800,7 +1799,7 @@ fn plan_unsealed_proven_standard_tx(
     }
 
     // What the policy pass will learn about the transaction's calls, established before anything else.
-    let facts = establish_call_facts(base.actions(), indexer_url)?;
+    let facts = establish_call_facts(&base, indexer_url)?;
 
     // Claim every surplus for the wallet, then plan a shielded deficit against the wallet's own shielded
     // coins together with the shielded claims — a no-op when ledger `balance()` has neither. Pure
