@@ -1224,12 +1224,14 @@ fn scan_shielded_inflow<P: midnight_storage::Storable<InMemoryDB>>(
 }
 
 /// What the wallet establishes about the calls of a transaction it is asked to complete, for the
-/// policy pass: the arguments the tooling disclosed (each checked against the transaction — a
-/// disclosure that opens nothing is refused), and the verifier key each called contract holds on
-/// chain — refusing a call whose proof does not verify against that key, since the policy would be
-/// judging a key the transaction could only land under after the contract replaced it.
+/// policy pass: the arguments and coins the tooling disclosed (each checked against the transaction —
+/// a disclosure that opens nothing is refused), the coins the transaction pays the wallet itself
+/// (decrypted), and the verifier key each called contract holds on chain — refusing a call whose
+/// proof does not verify against that key, since the policy would be judging a key the transaction
+/// could only land under after the contract replaced it.
 pub(crate) fn establish_call_facts<S, B>(
     tx: &StandardTransaction<S, ProofMarker, B, InMemoryDB>,
+    crypto_provider: &MidnightCryptoProvider,
     indexer_url: &str,
     disclosures: &Disclosures,
 ) -> Result<CallFacts, std::io::Error>
@@ -1239,7 +1241,18 @@ where
         + midnight_ledger::structure::PedersenDowngradeable<InMemoryDB>,
 {
     let actions: Vec<_> = tx.actions().collect();
-    let arguments = crate::contracts::verify_disclosures(actions.iter().cloned(), disclosures)?;
+    let (arguments, mut coins) =
+        crate::contracts::verify_disclosures(actions.iter().cloned(), disclosures)?;
+    let mut paid_to_wallet = Vec::new();
+    if let Some(offer) = tx.guaranteed_coins.as_deref() {
+        paid_to_wallet.extend(crypto_provider.recognize_shielded_coins(offer));
+    }
+    for pair in tx.fallible_coins.iter() {
+        paid_to_wallet.extend(crypto_provider.recognize_shielded_coins(pair.deref().1.deref()));
+    }
+    for (commitment, token, value) in paid_to_wallet {
+        coins.insert(commitment, (token, value));
+    }
     let addresses: BTreeSet<_> = actions
         .iter()
         .filter_map(|(_, action)| match action {
@@ -1256,6 +1269,7 @@ where
     Ok(CallFacts {
         operation_keys: crate::contracts::operation_keys(&operations)?,
         arguments,
+        coins,
     })
 }
 
@@ -1804,7 +1818,7 @@ fn plan_unsealed_proven_standard_tx(
     }
 
     // What the policy pass will learn about the transaction's calls, established before anything else.
-    let facts = establish_call_facts(&base, indexer_url, disclosures)?;
+    let facts = establish_call_facts(&base, crypto_provider, indexer_url, disclosures)?;
 
     // Claim every surplus for the wallet, then plan a shielded deficit against the wallet's own shielded
     // coins together with the shielded claims — a no-op when ledger `balance()` has neither. Pure
