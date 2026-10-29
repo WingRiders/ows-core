@@ -615,6 +615,7 @@ fn sign_hash_with_credential(
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction: None,
+        passed_through: false,
     })
 }
 
@@ -646,14 +647,15 @@ pub fn sign_transaction(
     let key = decrypt_signing_key(wallet, chain.chain_type, credential, index, vault_path)?;
     let signable_tx = prepare_signable_tx(&chain, tx_bytes, &key, |_| Ok(()), vault_path)?;
     let signer = signer_for_chain(&chain)?;
-    let signable = signer.extract_signable_bytes(&signable_tx)?;
+    let signable = signer.extract_signable_bytes(&signable_tx.bytes)?;
     let output = signer.sign_transaction(key.expose(), signable)?;
-    let transaction = signed_transaction_hex(&chain, signer.as_ref(), &signable_tx, &output)?;
+    let transaction = signed_transaction_hex(&chain, signer.as_ref(), &signable_tx.bytes, &output)?;
 
     Ok(SignResult {
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction,
+        passed_through: signable_tx.passed_through,
     })
 }
 
@@ -673,6 +675,16 @@ pub fn decode_tx_input(chain: &ows_core::Chain, tx_input: &str) -> Result<Vec<u8
         .map_err(|e| OwsLibError::InvalidInput(format!("invalid hex transaction: {e}")))
 }
 
+/// A transaction [`prepare_signable_tx`] made ready to sign.
+pub struct SignableTx {
+    /// The bytes to sign.
+    pub bytes: Vec<u8>,
+    /// The wallet hands the transaction back as it came: it added nothing to it and signs nothing for
+    /// it. Only a Midnight transaction someone else sponsors is (`payFees: false`, nothing to fund or
+    /// claim); [`SignResult::passed_through`] tells the caller so.
+    pub passed_through: bool,
+}
+
 /// Second, key-aware step of preparing a signable transaction. A no-op for every chain except
 /// Midnight, where the DApp Connector request carried through by `decode_tx_input` is parsed and
 /// balanced — using `key` to pull in the wallet's own inputs — into the transaction to sign. Every
@@ -687,9 +699,12 @@ pub fn prepare_signable_tx(
     key: &SecretBytes,
     gate: impl FnOnce(serde_json::Value) -> Result<(), OwsLibError>,
     vault_path: Option<&Path>,
-) -> Result<Vec<u8>, OwsLibError> {
+) -> Result<SignableTx, OwsLibError> {
     if chain.chain_type != ChainType::Midnight {
-        return Ok(tx_bytes);
+        return Ok(SignableTx {
+            bytes: tx_bytes,
+            passed_through: false,
+        });
     }
     // decode_tx_input carried the DApp Connector request through as UTF-8; parse it and plan the
     // balancing inertly. `plan_connector_tx` routes by the connector `method` (absent `method`
@@ -717,8 +732,14 @@ pub fn prepare_signable_tx(
         .map_err(|e| OwsLibError::InvalidInput(e.to_string()))?;
     gate(chain_extra)?;
 
-    plan.authorize(chain.chain_id, &crypto_provider, vault_path)
-        .map_err(|e| OwsLibError::InvalidInput(e.to_string()))
+    let passed_through = plan.passes_through();
+    let bytes = plan
+        .authorize(chain.chain_id, &crypto_provider, vault_path)
+        .map_err(|e| OwsLibError::InvalidInput(e.to_string()))?;
+    Ok(SignableTx {
+        bytes,
+        passed_through,
+    })
 }
 
 /// The fully signed, sealed transaction hex — populated only for chains that assemble a complete
@@ -893,6 +914,7 @@ pub fn sign_nep413_message(
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction: None,
+        passed_through: false,
     })
 }
 
@@ -941,6 +963,7 @@ pub fn sign_typed_data(
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction: None,
+        passed_through: false,
     })
 }
 
@@ -1044,7 +1067,7 @@ pub fn sign_and_send(
         return sign_encode_and_broadcast_in(
             key.expose(),
             chain,
-            &signable_tx,
+            &signable_tx.bytes,
             rpc_url,
             vault_path,
         );
@@ -1056,7 +1079,7 @@ pub fn sign_and_send(
     }
     let key = decrypt_signing_key(wallet, chain_info.chain_type, credential, index, vault_path)?;
     let signable_tx = prepare_signable_tx(&chain_info, tx_bytes, &key, |_| Ok(()), vault_path)?;
-    sign_encode_and_broadcast_in(key.expose(), chain, &signable_tx, rpc_url, vault_path)
+    sign_encode_and_broadcast_in(key.expose(), chain, &signable_tx.bytes, rpc_url, vault_path)
 }
 
 /// The Midnight `submitTransaction` a send request carries, checked as the node checks a sealed
