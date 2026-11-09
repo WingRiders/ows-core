@@ -288,37 +288,109 @@ impl DustFeePlan {
     }
 }
 
-/// Whether `tx`'s DUST section covers the fee the node will charge. Mirrors the node's fee gate
-/// (`well_formed` computes `fees(params, true)` then rejects any segment/token whose `balance` of that
-/// fee goes negative): unlike `tx_balance_imbalances` (which uses `balance(None)` and so ignores the
-/// fee entirely), this charges the real fee, so a DUST section that only satisfies structural balance
-/// but under-covers the fee is correctly rejected. `fees(_, true)` enforces the guaranteed-compute
-/// time-to-dismiss bound; a tx still too small to satisfy it is reported as not-covered so the caller
-/// keeps growing the section (the proof-bearing spend adds the bytes that lift the bound).
-fn dust_section_covers_fee<B>(
-    tx: &Transaction<MnSig, ProofMarker, B, InMemoryDB>,
+/// How the node's fee gate judges a transaction. The gate (`well_formed`) computes `fees(params,
+/// true)` — which refuses a transaction whose validation and guaranteed work take longer to check than
+/// its size buys it (`OutsideTimeToDismiss`: at least `min_time_to_dismiss`, more for larger
+/// transactions), the mempool wall a small call plus a funding offer runs into — then rejects any
+/// segment/token whose `balance` of that fee goes negative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FeeGate {
+    /// Admitted: the DUST section covers the fee.
+    Covered,
+    /// The DUST section pays less than the fee.
+    Uncovered,
+    /// Refused whatever DUST it carries: checking it takes `time_to_dismiss`, a transaction of `size`
+    /// bytes may take at most `allowed`. Only more bytes per unit of work get it through — a
+    /// proof-bearing DUST spend adds both, a registration adds work and almost no bytes.
+    TooCostlyForItsSize {
+        time_to_dismiss: midnight_base_crypto::cost_model::CostDuration,
+        allowed: midnight_base_crypto::cost_model::CostDuration,
+        size: u64,
+    },
+}
+
+impl std::fmt::Display for FeeGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeeGate::Covered => write!(f, "the DUST section covers the fee"),
+            FeeGate::Uncovered => write!(f, "the DUST section pays less than the fee"),
+            FeeGate::TooCostlyForItsSize {
+                time_to_dismiss,
+                allowed,
+                size,
+            } => write!(
+                f,
+                "the node would refuse it at the mempool (OutsideTimeToDismiss): it takes \
+                 {time_to_dismiss:?} to check, a {size}-byte transaction may take at most {allowed:?}"
+            ),
+        }
+    }
+}
+
+/// Judge `tx` as the node's fee gate does — see [`FeeGate`]. Unlike `tx_balance_imbalances` (which
+/// uses `balance(None)` and so ignores the fee entirely), this charges the real fee, so a DUST section
+/// that only satisfies structural balance but under-covers the fee is correctly rejected.
+pub(super) fn fee_gate<T: FeeChecked>(
+    tx: &T,
     params: &LedgerParameters,
-) -> Result<bool, std::io::Error>
-where
-    B: midnight_storage::Storable<InMemoryDB>
-        + midnight_ledger::structure::PedersenDowngradeable<InMemoryDB>
-        + midnight_serialize::Serializable,
-    Transaction<MnSig, ProofMarker, B, InMemoryDB>: midnight_serialize::Serializable,
-{
+) -> Result<FeeGate, std::io::Error> {
     use midnight_ledger::error::FeeCalculationError;
-    let fee = match tx.fees(params, true) {
+    let fee = match tx.gate_fees(params) {
         Ok(f) => f,
-        // `OutsideTimeToDismiss` means the tx's guaranteed compute exceeds the size-derived
-        // time-to-dismiss bound — not coverable by more dust as-is, so report not-covered and let the
-        // caller grow the section (the proof-bearing spend adds the bytes that lift the bound).
-        Err(FeeCalculationError::OutsideTimeToDismiss { .. }) => return Ok(false),
+        Err(FeeCalculationError::OutsideTimeToDismiss {
+            time_to_dismiss,
+            allowed_time_to_dismiss,
+            size,
+        }) => {
+            return Ok(FeeGate::TooCostlyForItsSize {
+                time_to_dismiss,
+                allowed: allowed_time_to_dismiss,
+                size,
+            })
+        }
         Err(e) => return Err(err(format!("DUST fee check failed: {e:?}"))),
     };
-    let balances = tx
-        .balance(Some(fee))
-        .map_err(|e| err(format!("transaction balance check failed: {e:?}")))?;
-    Ok(balances.into_iter().all(|(_, bal)| bal >= 0))
+    let covered = tx
+        .gate_balance(fee)
+        .map_err(|e| err(format!("transaction balance check failed: {e}")))?;
+    Ok(if covered {
+        FeeGate::Covered
+    } else {
+        FeeGate::Uncovered
+    })
 }
+
+/// The two ledger calls the fee gate makes, for an unsealed or a sealed transaction alike.
+pub(super) trait FeeChecked {
+    fn gate_fees(
+        &self,
+        params: &LedgerParameters,
+    ) -> Result<u128, midnight_ledger::error::FeeCalculationError>;
+    /// Whether every segment and token still balances once `fee` is charged.
+    fn gate_balance(&self, fee: u128) -> Result<bool, String>;
+}
+
+macro_rules! fee_checked {
+    ($binding:ty) => {
+        impl FeeChecked for Transaction<MnSig, ProofMarker, $binding, InMemoryDB> {
+            fn gate_fees(
+                &self,
+                params: &LedgerParameters,
+            ) -> Result<u128, midnight_ledger::error::FeeCalculationError> {
+                self.fees(params, true)
+            }
+            fn gate_balance(&self, fee: u128) -> Result<bool, String> {
+                Ok(self
+                    .balance(Some(fee))
+                    .map_err(|e| format!("{e:?}"))?
+                    .into_iter()
+                    .all(|(_, bal)| bal >= 0))
+            }
+        }
+    };
+}
+fee_checked!(PedersenRandomness);
+fee_checked!(PureGeneratorPedersen);
 
 /// The fee a first DUST section is sized against: the margined fee of the transaction with a
 /// zero-allowance registration in place, which the sizing loops then grow until the section covers it.
@@ -357,17 +429,29 @@ pub(super) struct RegistrationFee {
     pub(super) intent_ttl: Timestamp,
 }
 
+/// How sizing a generationless registration for the wallet's own transaction came out.
+pub(super) enum RegistrationSizing {
+    /// The registration pays the fee.
+    Pays(Box<RegistrationFee>),
+    /// The NIGHT it would register has not generated enough DUST to cover the fee.
+    NotEnoughDust,
+    /// The node would refuse the transaction for its size whatever the registration allows (a
+    /// [`FeeGate::TooCostlyForItsSize`]): a registration adds work and almost no bytes, so a larger
+    /// one never clears it.
+    Walled(FeeGate),
+}
+
 /// Size a signature-based **generationless registration** that pays the transaction's DUST fee from
 /// the wallet's unregistered NIGHT among the selected inputs, **without** real proving or a dust sync.
 /// The fee depends on the tx (dust-section bytes included), so estimate → build section → re-check,
 /// converging within a few iterations. The registration needs no proof, so it is final once sized.
 ///
-/// Returns `None` when that NIGHT has not generated enough DUST to cover the fee, or when the tx
-/// cannot meet the time-to-dismiss bound this way. The caller then pays with [`size_spend_fee`]: a
-/// young NIGHT coin must not block a wallet that holds DUST.
+/// When it cannot pay — that NIGHT has not generated enough DUST to cover the fee, or the tx cannot
+/// meet the time-to-dismiss bound this way — the caller pays with [`size_spend_fee`]: a young NIGHT
+/// coin must not block a wallet that holds DUST.
 pub(super) fn size_registration_fee(
     ctx: &DustFeeContext,
-) -> Result<Option<RegistrationFee>, std::io::Error> {
+) -> Result<RegistrationSizing, std::io::Error> {
     const MAX_FEE_ITERS: usize = 8;
     let params = ctx.ledger_params;
     let intent_ttl = chain_aligned_intent_ttl(ctx.dust_ctime);
@@ -382,7 +466,7 @@ pub(super) fn size_registration_fee(
             ctx.dust_ctime,
         )?
         else {
-            return Ok(None);
+            return Ok(RegistrationSizing::NotEnoughDust);
         };
         let tx_check = wrap_proven_standard(
             ctx.stx,
@@ -395,11 +479,17 @@ pub(super) fn size_registration_fee(
                 intent_ttl,
             ),
         );
-        if dust_section_covers_fee(&tx_check, params)? {
-            return Ok(Some(RegistrationFee {
-                dust_actions: reg,
-                intent_ttl,
-            }));
+        match fee_gate(&tx_check, params)? {
+            FeeGate::Covered => {
+                return Ok(RegistrationSizing::Pays(Box::new(RegistrationFee {
+                    dust_actions: reg,
+                    intent_ttl,
+                })))
+            }
+            refused @ FeeGate::TooCostlyForItsSize { .. } => {
+                return Ok(RegistrationSizing::Walled(refused))
+            }
+            FeeGate::Uncovered => {}
         }
         fee_target = with_drift_margin(
             tx_check
@@ -411,7 +501,7 @@ pub(super) fn size_registration_fee(
         )
         .max(fee_target.saturating_add(1));
     }
-    Ok(None)
+    Ok(RegistrationSizing::NotEnoughDust)
 }
 
 /// Size a proof-bearing **DUST spend** of the wallet's generated dust that pays the transaction's fee,
@@ -434,10 +524,17 @@ pub(super) fn size_spend_fee(
     let (params, dust_ctime) = reprice_after_sync(ctx.indexer_url, ctx.dust_ctime)?;
     let intent_ttl = chain_aligned_intent_ttl(dust_ctime);
     let mut fee_target = initial_fee_target(ctx, &params, dust_ctime, intent_ttl)?;
+    // The last time the gate refused a candidate for its size, not its fee — what to report when no
+    // candidate gets through, since "the fee is not covered" would send the caller after more DUST —
+    // and the spends the next section must hold: a spend's proof adds more to what the mempool allows
+    // the transaction than checking it costs.
+    let mut wall: Option<FeeGate> = None;
+    let mut min_spends = 1;
 
     for attempt in 0..MAX_FEE_ITERS {
         let plan = DustSpendPlan {
             fee_dust: fee_target,
+            min_spends,
             dust_ctime,
             intent_ttl,
             seg_id: ctx.seg_id,
@@ -446,7 +543,13 @@ pub(super) fn size_spend_fee(
         let dust_actions = ctx
             .crypto_provider
             .mock_dust_spends(&dust_state, &plan, &ctx.stx.network_id)
-            .map_err(|e| err(e.to_string()))?;
+            .map_err(|e| match &wall {
+                Some(refused) => err(format!(
+                    "cannot pay for this transaction: {refused}; another DUST spend would lift \
+                     it, but {e}"
+                )),
+                None => err(e.to_string()),
+            })?;
         let tx_check = wrap_proven_standard(
             ctx.stx,
             ctx.seg_id,
@@ -458,21 +561,29 @@ pub(super) fn size_spend_fee(
                 intent_ttl,
             ),
         );
-        if dust_section_covers_fee(&tx_check, &params)? {
-            return Ok((
-                DustFeePlan::Spend {
-                    plan,
-                    dust_state: Box::new(dust_state),
-                    ledger_params: Box::new(params),
-                },
-                intent_ttl,
-            ));
+        match fee_gate(&tx_check, &params)? {
+            FeeGate::Covered => {
+                return Ok((
+                    DustFeePlan::Spend {
+                        plan,
+                        dust_state: Box::new(dust_state),
+                        ledger_params: Box::new(params),
+                    },
+                    intent_ttl,
+                ))
+            }
+            // A higher fee target does not grow the section when one note covers it, so ask for
+            // another spend outright.
+            refused @ FeeGate::TooCostlyForItsSize { .. } => {
+                wall = Some(refused);
+                min_spends = dust_actions.spends.len() + 1;
+            }
+            FeeGate::Uncovered => wall = None,
         }
 
         // Re-estimate against the section we just built — margined, and via `fees_with_margin`'s
-        // `enforce_time_to_dismiss: false`, so a tx still under the time-to-dismiss bound grows its
-        // section here instead of erroring out (which is what `dust_section_covers_fee` returning
-        // not-covered for `OutsideTimeToDismiss` asks the loop to do).
+        // `enforce_time_to_dismiss: false`, so a tx still over the time-to-dismiss bound is priced
+        // here instead of erroring out; the next section carries the extra spend that lifts it.
         let actual_fee = with_drift_margin(
             tx_check
                 .fees_with_margin(&params, FEE_BLOCKS_MARGIN)
@@ -486,6 +597,12 @@ pub(super) fn size_spend_fee(
             .max(fee_target.saturating_add(1))
             .max(dust_paid.saturating_add(1));
         if attempt + 1 == MAX_FEE_ITERS {
+            if let Some(refused) = wall {
+                return Err(err(format!(
+                    "cannot pay for this transaction: {refused}, and {MAX_FEE_ITERS} DUST \
+                     sections did not lift it"
+                )));
+            }
             return Err(err(format!(
                 "failed to cover the DUST fee after {MAX_FEE_ITERS} attempts \
                  (target={fee_target}, paid={dust_paid}, fee={actual_fee})"
@@ -613,12 +730,18 @@ pub(crate) fn size_merge_registration_fee(
         };
         let merged =
             merged_with_taker_dust(maker, taker_base, dust_seg, Some(reg.clone()), intent_ttl)?;
-        if dust_section_covers_fee(&merged, ledger_params)? {
-            return Ok(Some(MergeRegistrationFee {
-                dust_actions: reg,
-                intent_ttl,
-                binding_commitment,
-            }));
+        match fee_gate(&merged, ledger_params)? {
+            FeeGate::Covered => {
+                return Ok(Some(MergeRegistrationFee {
+                    dust_actions: reg,
+                    intent_ttl,
+                    binding_commitment,
+                }))
+            }
+            // A registration adds work and almost no bytes, so a larger one never clears the wall; the
+            // taker pays with a DUST spend instead.
+            FeeGate::TooCostlyForItsSize { .. } => return Ok(None),
+            FeeGate::Uncovered => {}
         }
         fee_target = with_drift_margin(
             merged
@@ -680,9 +803,15 @@ pub(crate) fn size_merge_dust_fee(
             .map_err(|e| err(format!("merged DUST fee estimate failed: {e:?}")))?,
     );
 
+    // A merged transaction the gate refuses for its size gets one more DUST spend per round: a spend's
+    // proof adds more to what the mempool allows than checking it costs.
+    let mut spend_wall: Option<FeeGate> = None;
+    let mut min_spends = 1;
+
     for attempt in 0..MAX_FEE_ITERS {
         let plan = DustSpendPlan {
             fee_dust: fee_target,
+            min_spends,
             dust_ctime,
             intent_ttl,
             seg_id: dust_seg,
@@ -690,7 +819,13 @@ pub(crate) fn size_merge_dust_fee(
         };
         let dust_actions = crypto_provider
             .mock_dust_spends(&dust_state, &plan, &taker_base.network_id)
-            .map_err(|e| err(e.to_string()))?;
+            .map_err(|e| match &spend_wall {
+                Some(refused) => err(format!(
+                    "cannot pay for the merged transaction: {refused}; another DUST spend would \
+                     lift it, but {e}"
+                )),
+                None => err(e.to_string()),
+            })?;
         let merged = merged_with_taker_dust(
             maker,
             taker_base,
@@ -698,51 +833,44 @@ pub(crate) fn size_merge_dust_fee(
             Some(dust_actions.clone()),
             intent_ttl,
         )?;
-        // Charge the node's real fee, enforcing the time-to-dismiss bound as `well_formed` does.
-        let fee = match merged.fees(&ledger_params, true) {
-            Ok(fee) => fee,
-            // `OutsideTimeToDismiss` is a size-vs-compute bound, not a fee shortfall: checking the
-            // merged tx takes longer than its serialized size allows the node to spend dismissing it.
-            // A DUST spend adds more to that allowance than it costs to check only once the transaction
-            // is past the size floor, which can take several spends, so fail with the node's numbers
-            // rather than spinning the loop.
-            Err(e) if format!("{e:?}").contains("OutsideTimeToDismiss") => {
-                return Err(err(format!(
-                    "the merged transaction cannot satisfy the node's time-to-dismiss bound ({e:?}): \
-                     checking it takes longer than its size allows. Every NIGHT coin either side \
-                     spends or receives in the guaranteed section adds to that time, so a swap paid \
-                     from fewer NIGHT coins fits more easily; shielded coins on either side add proof \
-                     bytes that raise the bound."
-                )));
+        match fee_gate(&merged, &ledger_params)? {
+            FeeGate::Covered => {
+                return Ok(MergeDustFee {
+                    plan,
+                    dust_state: Box::new(dust_state),
+                    ledger_params,
+                })
             }
-            Err(e) => return Err(err(format!("merged DUST fee check failed: {e:?}"))),
-        };
-        let balances = merged
-            .balance(Some(fee))
-            .map_err(|e| err(format!("merged balance check failed: {e:?}")))?;
-        if balances.into_iter().all(|(_, bal)| bal >= 0) {
-            return Ok(MergeDustFee {
-                plan,
-                dust_state: Box::new(dust_state),
-                ledger_params,
-            });
+            refused @ FeeGate::TooCostlyForItsSize { .. } => {
+                spend_wall = Some(refused);
+                min_spends = dust_actions.spends.len() + 1;
+            }
+            FeeGate::Uncovered => spend_wall = None,
         }
 
-        // The DUST section under-covers the fee: grow the target — to the *margined* fee of the tx we
-        // just measured, so the next round's section survives the price drift too — and re-size.
+        // The DUST section under-covers the fee, or the next one carries another spend: grow the
+        // target — to the *margined* fee of the tx we just measured, so the next round's section
+        // survives the price drift too — and re-size.
+        let fee = merged
+            .fees(&ledger_params, false)
+            .map_err(|e| err(format!("merged DUST fee re-estimate failed: {e:?}")))?;
         let margin_fee = with_drift_margin(
             merged
                 .fees_with_margin(&ledger_params, FEE_BLOCKS_MARGIN)
                 .map_err(|e| err(format!("merged DUST fee re-estimate failed: {e:?}")))?,
-            merged
-                .fees(&ledger_params, false)
-                .map_err(|e| err(format!("merged DUST fee re-estimate failed: {e:?}")))?,
+            fee,
         );
         let dust_paid = sum_dust_v_fee(dust_actions.spends.iter_deref());
         fee_target = margin_fee
             .max(fee_target.saturating_add(1))
             .max(dust_paid.saturating_add(1));
         if attempt + 1 == MAX_FEE_ITERS {
+            if let Some(refused) = spend_wall {
+                return Err(err(format!(
+                    "cannot pay for the merged transaction: {refused}, and {MAX_FEE_ITERS} DUST \
+                     sections did not lift it"
+                )));
+            }
             return Err(err(format!(
                 "failed to cover the merged DUST fee after {MAX_FEE_ITERS} attempts \
                  (target={fee_target}, paid={dust_paid}, fee={fee})"
