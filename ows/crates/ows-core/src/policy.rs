@@ -36,7 +36,22 @@ pub struct Policy {
     /// Opaque configuration passed to the executable (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
+    /// How long the executable may run, in milliseconds, before the request is denied
+    /// ([`DEFAULT_POLICY_TIMEOUT_MS`] when absent). An executable that reads a slow node may need
+    /// more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     pub action: PolicyAction,
+}
+
+/// How long an executable policy may run when its policy sets no `timeout_ms`.
+pub const DEFAULT_POLICY_TIMEOUT_MS: u64 = 5_000;
+
+impl Policy {
+    /// The executable's time limit: `timeout_ms`, or [`DEFAULT_POLICY_TIMEOUT_MS`].
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(DEFAULT_POLICY_TIMEOUT_MS))
+    }
 }
 
 /// Which operation a [`PolicyContext`] was built for. Always present in the serialized
@@ -209,6 +224,7 @@ mod tests {
             ],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
 
@@ -232,8 +248,31 @@ mod tests {
             "action": "deny"
         }"#;
         let policy: Policy = serde_json::from_str(json).unwrap();
+        assert_eq!(policy.timeout(), std::time::Duration::from_secs(5));
+        assert!(!serde_json::to_string(&policy)
+            .unwrap()
+            .contains("timeout_ms"));
         assert_eq!(policy.executable.unwrap(), "/usr/local/bin/simulate-tx");
         assert!(policy.config.is_some());
+    }
+
+    #[test]
+    fn test_policy_with_its_own_timeout() {
+        let json = r#"{
+            "id": "slow-node",
+            "name": "Slow node",
+            "version": 1,
+            "created_at": "2026-11-24T10:00:00Z",
+            "rules": [],
+            "executable": "/usr/local/bin/check",
+            "timeout_ms": 12000,
+            "action": "deny"
+        }"#;
+        let policy: Policy = serde_json::from_str(json).unwrap();
+        assert_eq!(policy.timeout_ms, Some(12_000));
+        assert_eq!(policy.timeout(), std::time::Duration::from_secs(12));
+        let round_trip: serde_json::Value = serde_json::to_value(&policy).unwrap();
+        assert_eq!(round_trip["timeout_ms"], 12_000);
     }
 
     #[test]

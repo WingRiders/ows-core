@@ -1669,6 +1669,7 @@ mod tests {
             rules: vec![ows_core::PolicyRule::AllowedChains { chain_ids }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
 
@@ -3390,6 +3391,7 @@ mod tests {
             rules: vec![],
             executable: Some(script.to_str().unwrap().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         crate::policy_store::save_policy(&policy, Some(dir.path())).unwrap();
@@ -4349,6 +4351,7 @@ mod tests {
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         crate::policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -4502,6 +4505,7 @@ mod tests {
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         crate::policy_store::save_policy(&policy, Some(vault)).unwrap();

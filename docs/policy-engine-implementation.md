@@ -142,7 +142,7 @@ The policy engine fails closed. Any failure results in denial:
 | Executable not found | Deny |
 | Executable exits non-zero | Deny |
 | Executable returns invalid JSON | Deny |
-| Executable times out (5s) | Deny |
+| Executable times out (`timeout_ms`, default 5000 ms) | Deny |
 | Unknown declarative rule type | Deny |
 
 ## 8. Managing Policies via CLI

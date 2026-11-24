@@ -92,6 +92,7 @@ mod tests {
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         }
     }
@@ -196,6 +197,7 @@ mod tests {
             rules: vec![],
             executable: Some("/usr/local/bin/simulate-tx".to_string()),
             config: Some(serde_json::json!({"rpc": "https://mainnet.base.org"})),
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
 

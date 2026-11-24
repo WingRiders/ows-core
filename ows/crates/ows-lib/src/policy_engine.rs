@@ -27,7 +27,13 @@ fn evaluate_one(policy: &Policy, context: &PolicyContext) -> PolicyResult {
 
     // Executable — only if declarative rules passed
     if let Some(ref exe) = policy.executable {
-        return evaluate_executable(exe, policy.config.as_ref(), &policy.id, context);
+        return evaluate_executable(
+            exe,
+            policy.config.as_ref(),
+            &policy.id,
+            context,
+            policy.timeout(),
+        );
     }
 
     PolicyResult::allowed()
@@ -116,6 +122,7 @@ fn evaluate_executable(
     config: Option<&serde_json::Value>,
     policy_id: &str,
     ctx: &PolicyContext,
+    timeout: Duration,
 ) -> PolicyResult {
     // Build stdin payload: context + policy_config
     let mut payload = serde_json::to_value(ctx).unwrap_or_default();
@@ -149,8 +156,7 @@ fn evaluate_executable(
         let _ = stdin.write_all(&stdin_bytes);
     }
 
-    // Wait with timeout (5 seconds)
-    let output = match wait_with_timeout(&mut child, Duration::from_secs(5)) {
+    let output = match wait_with_timeout(&mut child, timeout) {
         Ok(output) => output,
         Err(reason) => return PolicyResult::denied(policy_id, reason),
     };
@@ -216,7 +222,10 @@ fn wait_with_timeout(
                 if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("executable timed out after {}s", timeout.as_secs()));
+                    return Err(format!(
+                        "executable timed out after {} ms",
+                        timeout.as_millis()
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -232,6 +241,9 @@ mod tests {
         SpendingContext, TransactionContext, TransactionEffect, TypedDataContext,
     };
     use ows_core::{PolicyAction, PolicyRequestType};
+
+    const DEFAULT_TIMEOUT: Duration =
+        Duration::from_millis(ows_core::policy::DEFAULT_POLICY_TIMEOUT_MS);
 
     fn base_context() -> PolicyContext {
         PolicyContext {
@@ -266,6 +278,7 @@ mod tests {
             rules,
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         }
     }
@@ -403,14 +416,20 @@ mod tests {
     fn executable_invalid_json_denies() {
         let ctx = base_context();
         // sh without args just reads stdin, won't produce valid JSON → denied
-        let result = evaluate_executable("sh", None, "exe-invalid", &ctx);
+        let result = evaluate_executable("sh", None, "exe-invalid", &ctx, DEFAULT_TIMEOUT);
         assert!(!result.allow);
     }
 
     #[test]
     fn executable_nonexistent_binary_denies() {
         let ctx = base_context();
-        let result = evaluate_executable("/nonexistent/binary", None, "bad-exe", &ctx);
+        let result = evaluate_executable(
+            "/nonexistent/binary",
+            None,
+            "bad-exe",
+            &ctx,
+            DEFAULT_TIMEOUT,
+        );
         assert!(!result.allow);
         assert!(result.reason.unwrap().contains("failed to start"));
     }
@@ -433,7 +452,13 @@ mod tests {
         }
 
         let ctx = base_context();
-        let result = evaluate_executable(script.to_str().unwrap(), None, "script-allow", &ctx);
+        let result = evaluate_executable(
+            script.to_str().unwrap(),
+            None,
+            "script-allow",
+            &ctx,
+            DEFAULT_TIMEOUT,
+        );
         assert!(result.allow);
     }
 
@@ -454,7 +479,13 @@ mod tests {
         }
 
         let ctx = base_context();
-        let result = evaluate_executable(script.to_str().unwrap(), None, "script-deny", &ctx);
+        let result = evaluate_executable(
+            script.to_str().unwrap(),
+            None,
+            "script-deny",
+            &ctx,
+            DEFAULT_TIMEOUT,
+        );
         assert!(!result.allow);
         assert_eq!(result.reason.as_deref(), Some("nope"));
         assert_eq!(result.policy_id.as_deref(), Some("script-deny"));
@@ -473,7 +504,13 @@ mod tests {
         }
 
         let ctx = base_context();
-        let result = evaluate_executable(script.to_str().unwrap(), None, "exit-fail", &ctx);
+        let result = evaluate_executable(
+            script.to_str().unwrap(),
+            None,
+            "exit-fail",
+            &ctx,
+            DEFAULT_TIMEOUT,
+        );
         assert!(!result.allow);
     }
 
@@ -510,12 +547,68 @@ mod tests {
             }],
             executable: Some(script.to_str().unwrap().to_string()),
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
 
         let result = evaluate_policies(&[policy], &ctx);
         assert!(!result.allow);
         assert!(!marker.exists(), "executable should not have run");
+    }
+
+    fn executable_policy(
+        id: &str,
+        script_body: &str,
+        timeout_ms: Option<u64>,
+    ) -> (Policy, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("policy.sh");
+        std::fs::write(&script, script_body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let policy = Policy {
+            executable: Some(script.to_str().unwrap().to_string()),
+            timeout_ms,
+            ..policy_with_rules(id, vec![])
+        };
+        (policy, dir)
+    }
+
+    #[test]
+    fn an_executable_past_its_policys_timeout_is_a_denial() {
+        let (policy, _dir) = executable_policy(
+            "slow",
+            "#!/bin/sh\ncat >/dev/null\nsleep 2\necho '{\"allow\": true}'\n",
+            Some(200),
+        );
+        let started = std::time::Instant::now();
+        let result = evaluate_policies(&[policy], &base_context());
+        assert!(!result.allow);
+        assert_eq!(result.policy_id.as_deref(), Some("slow"));
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("executable timed out after 200 ms")
+        );
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn an_executable_within_its_policys_timeout_decides() {
+        let (policy, _dir) = executable_policy(
+            "patient",
+            "#!/bin/sh\ncat >/dev/null\nsleep 1\necho '{\"allow\": true}'\n",
+            Some(3_000),
+        );
+        assert!(evaluate_policies(&[policy], &base_context()).allow);
+    }
+
+    #[test]
+    fn a_policy_without_a_timeout_gets_the_default() {
+        let (policy, _dir) = executable_policy("default", "#!/bin/sh\n", None);
+        assert_eq!(policy.timeout(), DEFAULT_TIMEOUT);
     }
 
     // --- AllowedTypedDataContracts ---

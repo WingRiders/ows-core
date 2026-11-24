@@ -22,6 +22,7 @@ pub fn create(file: &str) -> Result<(), CliError> {
     println!("Rules:             {}", policy.rules.len());
     if let Some(ref exe) = policy.executable {
         println!("Executable:        {exe}");
+        println!("Timeout:           {} ms", policy.timeout().as_millis());
     }
     Ok(())
 }
@@ -83,6 +84,7 @@ pub fn show(id: &str) -> Result<(), CliError> {
     if let Some(ref exe) = policy.executable {
         println!();
         println!("Executable: {exe}");
+        println!("Timeout:    {} ms", policy.timeout().as_millis());
     }
     if let Some(ref cfg) = policy.config {
         println!("Config:     {cfg}");

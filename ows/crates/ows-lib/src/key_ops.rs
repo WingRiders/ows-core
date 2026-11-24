@@ -665,6 +665,7 @@ mod tests {
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -895,6 +896,7 @@ mod tests {
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
@@ -1239,6 +1241,7 @@ mod tests {
             ],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -1572,6 +1575,7 @@ else:
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
@@ -1644,6 +1648,7 @@ else:
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
@@ -1738,6 +1743,7 @@ verdict(total <= CAP, "summed movement %d (cap CAP)" % total)
             rules: vec![],
             executable: Some(script.to_str().unwrap().to_string()),
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -1922,6 +1928,7 @@ verdict(total <= CAP, "summed movement %d (cap CAP)" % total)
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
