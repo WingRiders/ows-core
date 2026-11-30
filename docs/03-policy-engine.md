@@ -171,6 +171,7 @@ echo '<PolicyContext JSON>' | /path/to/policy-executable
 - The executable MUST write a single `PolicyResult` JSON object to stdout
 - A non-zero exit code is treated as a denial
 - Stderr is captured by the evaluation path and may be surfaced in denial details
+- The executable inherits OWS's environment except `OWS_PASSPHRASE` and `LWS_PASSPHRASE`: under an agent the passphrase is the API token, which a policy has no use for
 
 ### Evaluation order within a policy
 

@@ -8,15 +8,17 @@ pub fn run(
     json_output: bool,
     rpc_url_override: Option<&str>,
 ) -> Result<(), CliError> {
-    // Check for API token — route through library for policy enforcement
-    let passphrase = super::peek_passphrase();
-    let actor = audit::Actor::from_passphrase(passphrase.as_deref());
+    // An API token routes through the library for policy enforcement. It leaves the environment
+    // here, before any policy runs, so no process this command starts inherits it.
+    let token = super::take_api_token();
+    let passphrase = token.as_deref().map(String::as_str);
+    let actor = audit::Actor::from_passphrase(passphrase);
     if matches!(actor, audit::Actor::ApiKey) {
         let result = ows_lib::sign_and_send(
             wallet_name,
             chain_str,
             tx_hex,
-            passphrase.as_deref(),
+            passphrase,
             index,
             rpc_url_override,
             None,

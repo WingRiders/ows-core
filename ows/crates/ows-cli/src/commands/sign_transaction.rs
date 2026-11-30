@@ -9,18 +9,14 @@ pub fn run(
     index: Option<u32>,
     json_output: bool,
 ) -> Result<(), CliError> {
-    // Check for API token in passphrase — route through library for policy enforcement
-    let passphrase = super::peek_passphrase();
-    let actor = audit::Actor::from_passphrase(passphrase.as_deref());
+    // An API token routes through the library for policy enforcement. It leaves the environment
+    // here, before any policy runs, so no process this command starts inherits it.
+    let token = super::take_api_token();
+    let passphrase = token.as_deref().map(String::as_str);
+    let actor = audit::Actor::from_passphrase(passphrase);
     if matches!(actor, audit::Actor::ApiKey) {
-        let result = ows_lib::sign_transaction(
-            wallet_name,
-            chain_str,
-            tx_hex,
-            passphrase.as_deref(),
-            index,
-            None,
-        );
+        let result =
+            ows_lib::sign_transaction(wallet_name, chain_str, tx_hex, passphrase, index, None);
         let result = match result {
             Ok(result) => result,
             // A policy refusal is a verdict worth recording — an agent repeatedly hitting its cap is

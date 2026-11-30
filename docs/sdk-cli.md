@@ -293,7 +293,7 @@ ows sign tx --wallet "my-wallet" --chain solana --tx "deadbeef..."
 | `--tx <HEX>` | Hex-encoded transaction bytes |
 | `--json` | Output structured JSON |
 
-Passphrases and API tokens are supplied via `OWS_PASSPHRASE` or an interactive prompt, not a dedicated `--passphrase` flag.
+Passphrases and API tokens are supplied via `OWS_PASSPHRASE` or an interactive prompt, not a dedicated `--passphrase` flag. A signing command takes an API token out of its environment (`OWS_PASSPHRASE` and `LWS_PASSPHRASE` both cleared) before any policy runs, so no process it starts inherits the token.
 
 ## Mnemonic Commands
 

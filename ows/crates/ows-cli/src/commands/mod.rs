@@ -102,13 +102,22 @@ pub fn read_passphrase() -> Zeroizing<String> {
     }
 }
 
-/// Peek at the passphrase value without consuming the env var.
-/// Returns `Some(value)` if OWS_PASSPHRASE is set (even if empty), `None` otherwise.
-/// Used by sign commands to detect API tokens before deciding the code path.
-pub fn peek_passphrase() -> Option<String> {
-    std::env::var("OWS_PASSPHRASE")
+/// Take an API token out of the environment: when OWS_PASSPHRASE (or, unset, LWS_PASSPHRASE) holds
+/// one, both variables are cleared and the token returned, so no process the command starts — a
+/// policy executable above all — inherits it. An owner's passphrase, or nothing, is left where
+/// [`resolve_signing_key`] reads it, and `None` returned. The signing commands call this first, to
+/// pick the token path before any policy runs.
+pub fn take_api_token() -> Option<Zeroizing<String>> {
+    let holds_token = std::env::var("OWS_PASSPHRASE")
         .ok()
         .or_else(|| std::env::var("LWS_PASSPHRASE").ok())
+        .is_some_and(|p| p.starts_with(ows_lib::key_store::TOKEN_PREFIX));
+    if !holds_token {
+        return None;
+    }
+    let ows = clear_env_var("OWS_PASSPHRASE");
+    let lws = clear_env_var("LWS_PASSPHRASE");
+    ows.or(lws).map(Zeroizing::new)
 }
 
 /// Resolve a wallet into the private key bytes for a specific chain.
@@ -138,4 +147,40 @@ pub fn resolve_signing_key(
         index,
         None,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The only test in this binary that sets OWS_PASSPHRASE or LWS_PASSPHRASE, so it runs alone on
+    /// them.
+    #[test]
+    fn a_signing_command_takes_the_token_out_of_the_environment() {
+        std::env::set_var("OWS_PASSPHRASE", "ows_key_secret-token");
+        std::env::set_var("LWS_PASSPHRASE", "ows_key_legacy-token");
+        let token = take_api_token().expect("the token");
+        assert_eq!(token.as_str(), "ows_key_secret-token");
+        assert!(std::env::var_os("OWS_PASSPHRASE").is_none());
+        assert!(
+            std::env::var_os("LWS_PASSPHRASE").is_none(),
+            "the legacy variable goes with it"
+        );
+
+        std::env::set_var("LWS_PASSPHRASE", "ows_key_legacy-token");
+        let token = take_api_token().expect("the legacy token");
+        assert_eq!(token.as_str(), "ows_key_legacy-token");
+        assert!(std::env::var_os("LWS_PASSPHRASE").is_none());
+
+        // An owner's passphrase stays for the decryption, which reads and clears it itself.
+        std::env::set_var("OWS_PASSPHRASE", "owner passphrase");
+        assert!(take_api_token().is_none());
+        assert_eq!(
+            std::env::var("OWS_PASSPHRASE").as_deref(),
+            Ok("owner passphrase")
+        );
+        std::env::remove_var("OWS_PASSPHRASE");
+
+        assert!(take_api_token().is_none(), "nothing set, nothing taken");
+    }
 }

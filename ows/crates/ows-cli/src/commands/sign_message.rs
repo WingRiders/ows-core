@@ -15,9 +15,11 @@ pub fn run(
     json_output: bool,
     address: Option<&str>,
 ) -> Result<(), CliError> {
-    // Check for API token in passphrase — route through library for policy enforcement
-    let passphrase = super::peek_passphrase();
-    let actor = audit::Actor::from_passphrase(passphrase.as_deref());
+    // An API token routes through the library for policy enforcement. It leaves the environment
+    // here, before any policy runs, so no process this command starts inherits it.
+    let token = super::take_api_token();
+    let passphrase = token.as_deref().map(String::as_str);
+    let actor = audit::Actor::from_passphrase(passphrase);
     let kind = if typed_data.is_some() {
         "typed_data"
     } else {
@@ -29,7 +31,7 @@ pub fn run(
                 wallet_name,
                 chain_str,
                 td_json,
-                passphrase.as_deref(),
+                passphrase,
                 index,
                 address,
                 None,
@@ -39,7 +41,7 @@ pub fn run(
                 wallet_name,
                 chain_str,
                 message,
-                passphrase.as_deref(),
+                passphrase,
                 Some(encoding),
                 index,
                 address,

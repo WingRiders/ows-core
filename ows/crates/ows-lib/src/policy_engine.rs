@@ -139,7 +139,11 @@ fn evaluate_executable(
         }
     };
 
+    // A token in OWS_PASSPHRASE, together with the API key file, decrypts the key's copy of each
+    // wallet secret. A policy decides on its input alone and needs no credential.
     let mut child = match Command::new(exe)
+        .env_remove("OWS_PASSPHRASE")
+        .env_remove("LWS_PASSPHRASE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
