@@ -340,6 +340,110 @@ pub fn log_balance_read(wallet_id: &str, chain_id: &str, actor: &Actor, outcome:
     );
 }
 
+/// The API key a token-gated call ran under, as its record names it. Never the token itself.
+pub struct ApiKeyRef {
+    pub id: String,
+    pub name: String,
+    pub policy_ids: Vec<String>,
+}
+
+impl ApiKeyRef {
+    /// The key `token` belongs to, found by the token's hash; `None` when no key matches.
+    pub fn of_token(token: &str) -> Option<Self> {
+        let key = ows_lib::key_store::load_api_key_by_token_hash(
+            &ows_lib::key_store::hash_token(token),
+            None,
+        )
+        .ok()?;
+        Some(Self {
+            id: key.id,
+            name: key.name,
+            policy_ids: key.policy_ids,
+        })
+    }
+}
+
+/// The details of a signing record: its kind and actor, under a token the key that asked, what was
+/// signed (`subject`, already `k=v, …`), then the verdict, and on allow the policies that allowed
+/// it (a denial names the one that refused). So the trail shows which agent asked and which policy
+/// decided.
+fn signing_details(
+    kind: &str,
+    actor: &Actor,
+    key: Option<&ApiKeyRef>,
+    subject: &str,
+    outcome: &Outcome,
+) -> String {
+    let mut details = format!("kind={kind}, actor={}", actor.as_str());
+    if let Some(key) = key {
+        details.push_str(&format!(
+            ", key_id={}, key_name={}",
+            encoded(&key.id),
+            encoded(&key.name)
+        ));
+    }
+    if !subject.is_empty() {
+        details.push_str(", ");
+        details.push_str(subject);
+    }
+    details.push_str(", ");
+    details.push_str(&outcome.describe());
+    if let (Some(key), Outcome::Allowed) = (key, outcome) {
+        details.push_str(&format!(", policy={}", policy_list(&key.policy_ids)));
+    }
+    details
+}
+
+/// What a grant request's record names: the wallet and its key, the account the key is bound to,
+/// and once it is signed, the digest its proof signs and when it expires (UNIX seconds).
+pub struct GrantRequestSummary {
+    pub name: String,
+    pub public_key: String,
+    pub account: String,
+    pub signed: Option<(String, u64)>,
+}
+
+impl GrantRequestSummary {
+    fn describe(&self) -> String {
+        let mut subject = format!(
+            "name={}, public_key={}, account={}",
+            encoded(&self.name),
+            encoded(&self.public_key),
+            encoded(&self.account)
+        );
+        if let Some((request_digest, expires_at)) = &self.signed {
+            subject.push_str(&format!(
+                ", request_digest={request_digest}, expires_at={expires_at}"
+            ));
+        }
+        subject
+    }
+}
+
+/// Convenience: log a grant request signed, or refused by a policy, as `sign_grant_request`.
+pub fn log_grant_request(
+    wallet_id: &str,
+    chain_id: &str,
+    actor: &Actor,
+    key: Option<&ApiKeyRef>,
+    request: &GrantRequestSummary,
+    outcome: &Outcome,
+) {
+    log_wallet_event(
+        wallet_id,
+        "sign_grant_request",
+        Some(chain_id),
+        None,
+        Some(signing_details(
+            "grant_request",
+            actor,
+            key,
+            &request.describe(),
+            outcome,
+        )),
+    );
+}
+
 /// Convenience: log a message or typed-data signing. `kind` distinguishes the two, since a typed-data
 /// signature can authorize on-chain value movement.
 pub fn log_message_signed(
@@ -656,6 +760,74 @@ mod tests {
         );
     }
 
+    fn agent_key() -> ApiKeyRef {
+        ApiKeyRef {
+            id: "7a2f1b3c".into(),
+            name: "treasury-agent".into(),
+            policy_ids: vec!["passport-grant".into()],
+        }
+    }
+
+    fn grant_request(signed: bool) -> GrantRequestSummary {
+        GrantRequestSummary {
+            name: "treasury-agent".into(),
+            public_key: "ab".repeat(64),
+            account: "11".repeat(32),
+            signed: signed.then(|| ("cd".repeat(32), 1_798_000_600)),
+        }
+    }
+
+    /// The owner's grant request record names the wallet, the account, the digest and the verdict;
+    /// under a token it also names the key and the policy that decided, and never the token.
+    #[test]
+    fn a_grant_request_record_names_the_account_digest_and_verdict() {
+        let owner = signing_details(
+            "grant_request",
+            &Actor::Owner,
+            None,
+            &grant_request(true).describe(),
+            &Outcome::Allowed,
+        );
+        assert_eq!(
+            owner,
+            format!(
+                "kind=grant_request, actor=owner, name=treasury-agent, public_key={}, account={}, \
+                 request_digest={}, expires_at=1798000600, outcome=allowed",
+                "ab".repeat(64),
+                "11".repeat(32),
+                "cd".repeat(32)
+            )
+        );
+
+        let token = signing_details(
+            "grant_request",
+            &Actor::ApiKey,
+            Some(&agent_key()),
+            &grant_request(true).describe(),
+            &Outcome::Allowed,
+        );
+        assert!(token.starts_with(
+            "kind=grant_request, actor=api_key, key_id=7a2f1b3c, key_name=treasury-agent, name="
+        ));
+        assert!(token.ends_with("outcome=allowed, policy=passport-grant"));
+
+        let denied = signing_details(
+            "grant_request",
+            &Actor::ApiKey,
+            Some(&agent_key()),
+            &grant_request(false).describe(),
+            &Outcome::Denied {
+                policy_id: "passport-grant",
+                reason: "grant requests need the owner",
+            },
+        );
+        assert!(!denied.contains("request_digest"));
+        assert!(denied.ends_with(
+            "outcome=denied, policy=passport-grant, reason=grant requests need the owner"
+        ));
+        assert!(!denied.contains("ows_key_"));
+    }
+
     /// The details split the way a reader splits them: into fields at `, `, then at the first `=`.
     fn fields(details: &str) -> Vec<(&str, &str)> {
         details
@@ -683,6 +855,11 @@ mod tests {
             ]
         );
 
+        let request = GrantRequestSummary {
+            name: forged.into(),
+            ..grant_request(false)
+        };
+        assert_eq!(fields(&request.describe())[0], ("name", encoded));
         let key = ows_lib::KeyOnlyInfo {
             curve: ows_core::KeyCurve::Jubjub,
             public_key: "ab".repeat(64),

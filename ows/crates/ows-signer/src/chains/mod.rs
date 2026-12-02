@@ -24,6 +24,7 @@ pub use self::midnight::{
     wrap_merge_envelope, DustSpendPlan, MidnightCryptoProvider, MidnightNetwork, MidnightSigner,
     ShieldedAuthorized, ShieldedSpendPlan,
 };
+pub use self::midnight_typed_data::MidnightTypedDataForm;
 pub use self::nano::NanoSigner;
 pub use self::near::NearSigner;
 pub use self::solana::SolanaSigner;
@@ -98,7 +99,7 @@ mod tests {
     #[test]
     fn every_chain_without_a_typed_data_form_refuses_it() {
         for chain_type in ALL_CHAIN_TYPES {
-            if chain_type == ChainType::Evm {
+            if matches!(chain_type, ChainType::Evm | ChainType::Midnight) {
                 continue;
             }
             let chain = default_chain_for_type(chain_type);

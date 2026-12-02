@@ -58,6 +58,21 @@ fn check_binding(key_type: &KeyType) -> Result<(), OwsLibError> {
     Ok(())
 }
 
+/// A key-only wallet has no accounts, so neither an index nor an address selects anything in it.
+pub(crate) fn refuse_account_selectors(
+    wallet: &EncryptedWallet,
+    index: Option<u32>,
+    address: Option<&str>,
+) -> Result<(), OwsLibError> {
+    if matches!(wallet.key_type, KeyType::KeyOnly(_)) && (index.is_some() || address.is_some()) {
+        return Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is key-only and has no accounts: an index or address selects nothing in it",
+            wallet.name
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a key-only wallet on a path that needs a key derived per chain, or accounts: such a
 /// wallet holds one key and nothing derived, and its key signs only what its own signer takes.
 pub(crate) fn refuse_key_only(wallet: &EncryptedWallet) -> Result<(), OwsLibError> {
@@ -1031,8 +1046,11 @@ pub fn signs_typed_data(chain: &ows_core::Chain) -> bool {
     signer_for_chain(chain).is_ok_and(|signer| signer.signs_typed_data())
 }
 
-/// Sign typed structured data in the chain's typed-data form (EIP-712 on EVM chains). Returns the
-/// hex-encoded signature. A chain whose signer has no typed-data form refuses.
+/// Sign typed structured data in the chain's typed-data form (EIP-712 on EVM chains; on Midnight
+/// MIP-0033's grant request, signed by a key-only JubJub wallet for the account its key is bound
+/// to). Returns the hex-encoded signature, and in `signed_data` the typed data as signed when the
+/// signer completed it (a Midnight grant request). A chain whose signer has no typed-data form
+/// refuses.
 ///
 /// Accepts either the owner's passphrase or an API token (`ows_key_...`).
 /// When a token is provided, policy enforcement occurs before signing.
@@ -1070,7 +1088,18 @@ pub fn sign_typed_data(
     let wallet = vault::load_wallet_by_name_or_id(wallet, vault_path)?;
     let signer = signer_for_chain(&chain)?;
     signer.typed_data_context(&chain, &wallet.key_type, typed_data_json)?;
-    let key = decrypt_signing_key(&wallet.id, chain.chain_type, credential, index, vault_path)?;
+    refuse_account_selectors(&wallet, index, address)?;
+    // A key-only wallet's signer takes the wallet's own key; any other wallet signs with the key
+    // derived for the chain.
+    let key = match &wallet.key_type {
+        KeyType::KeyOnly(_) => {
+            let envelope: CryptoEnvelope = serde_json::from_value(wallet.crypto.clone())?;
+            decrypt(&envelope, credential)?
+        }
+        KeyType::Mnemonic | KeyType::PrivateKey => {
+            decrypt_signing_key(&wallet.id, chain.chain_type, credential, index, vault_path)?
+        }
+    };
     signer.verify_sign_message_address(key.expose(), address)?;
     let signed = signer.sign_typed_data(&wallet.key_type, key.expose(), typed_data_json)?;
     Ok(SignResult::typed_data(signed))

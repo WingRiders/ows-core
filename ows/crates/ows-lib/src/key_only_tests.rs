@@ -14,6 +14,17 @@ pub(crate) fn create(vault: &Path, name: &str) -> WalletInfo {
     create_bound(vault, name, BIND)
 }
 
+/// A wallet whose record names no binding, which OWS never writes but may be handed.
+pub(crate) fn store_unbound(vault: &Path, name: &str) {
+    create(vault, name);
+    let mut wallet = vault::load_wallet_by_name_or_id(name, Some(vault)).unwrap();
+    let KeyType::KeyOnly(key) = &mut wallet.key_type else {
+        panic!("a key-only wallet");
+    };
+    key.bind = None;
+    vault::save_encrypted_wallet(&wallet, Some(vault)).unwrap();
+}
+
 pub(crate) fn public_key(wallet: &WalletInfo) -> String {
     wallet.key.as_ref().unwrap().public_key.clone()
 }

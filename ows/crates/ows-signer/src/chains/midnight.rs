@@ -1487,6 +1487,22 @@ impl ChainSigner for MidnightSigner {
         Ok(SecretBytes::new(blob))
     }
 
+    fn signs_typed_data(&self) -> bool {
+        true
+    }
+
+    /// Midnight's typed data is MIP-0033's grant request, signed by a key-only JubJub
+    /// wallet for the account its key is bound to: see [`super::midnight_typed_data`]. A mnemonic
+    /// wallet's keys sign none.
+    fn typed_data_context(
+        &self,
+        chain: &ows_core::Chain,
+        key: &ows_core::KeyType,
+        typed_data_json: &str,
+    ) -> Result<ows_core::policy::TypedDataContext, SignerError> {
+        super::midnight_typed_data::typed_data_context(chain.chain_id, key, typed_data_json)
+    }
+
     /// The binding names an account contract on `chain`, the one rule every typed-data request is
     /// held to: see [`super::midnight_typed_data`].
     fn check_binding(
@@ -1495,6 +1511,20 @@ impl ChainSigner for MidnightSigner {
         key: &ows_core::KeyType,
     ) -> Result<(), SignerError> {
         super::midnight_typed_data::check_binding(chain.chain_id, key)
+    }
+
+    fn sign_typed_data(
+        &self,
+        key: &ows_core::KeyType,
+        private_key: &[u8],
+        typed_data_json: &str,
+    ) -> Result<crate::traits::TypedDataSignature, SignerError> {
+        super::midnight_typed_data::sign_typed_data(
+            &format!("midnight:{}", self.network.reference()),
+            key,
+            private_key,
+            typed_data_json,
+        )
     }
 }
 

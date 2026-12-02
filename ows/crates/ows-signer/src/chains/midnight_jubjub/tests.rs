@@ -166,7 +166,8 @@ fn a_draft_with_a_member_the_key_adds_another_chain_or_no_object_is_refused() {
     }
     let other_chain =
         format!(r#"{{"chain":"midnight:preview","account":"{account}","grants":[{{}}]}}"#);
-    // The refusal names the chain asked for, never the draft's text.
+    // The refusal names the chain asked for, never the draft's text: the CLI reads a draft from any
+    // file it is given.
     assert_eq!(
         complete(&other_chain).unwrap_err().to_string(),
         "invalid message: the grant request draft's `chain` is not midnight:stagenet"

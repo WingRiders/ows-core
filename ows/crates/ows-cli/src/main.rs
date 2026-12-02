@@ -158,13 +158,15 @@ enum SignCommands {
         /// Wallet name or ID (uses stored encrypted mnemonic)
         #[arg(long, env = "OWS_WALLET")]
         wallet: String,
-        /// Message to sign
-        #[arg(long)]
-        message: String,
+        /// Message to sign (not needed with --typed-data, which is signed instead)
+        #[arg(long, required_unless_present = "typed_data")]
+        message: Option<String>,
         /// Message encoding: "utf8" or "hex"
         #[arg(long, default_value = "utf8")]
         encoding: String,
-        /// EIP-712 typed data JSON (EVM only)
+        /// Typed data JSON: EIP-712, inline, on EVM chains; on Midnight, inline or a path to a file
+        /// holding it (a value not starting with `{` is a path), a MIP-0033 grant request draft,
+        /// signed by a bound key-only JubJub wallet
         #[arg(long)]
         typed_data: Option<String>,
         /// Account index (default: 0, or the wallet's stored account on Midnight)
@@ -455,7 +457,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             } => commands::sign_message::run(
                 &chain,
                 &wallet,
-                &message,
+                message.as_deref().unwrap_or_default(),
                 &encoding,
                 typed_data.as_deref(),
                 index,

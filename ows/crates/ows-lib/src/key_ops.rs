@@ -299,6 +299,7 @@ pub fn sign_typed_data_with_api_key(
     //    TransactionContext — typed data is not a transaction)
     let signer = signer_for_chain(chain)?;
     let typed_data_ctx = signer.typed_data_context(chain, &key_type, typed_data_json)?;
+    crate::ops::refuse_account_selectors(&wallet, index, address)?;
 
     // 3b. Validate domain.chainId matches the requested chain (if present)
     // Prevents bypassing AllowedChains by submitting typed data with a different chainId
@@ -314,18 +315,36 @@ pub fn sign_typed_data_with_api_key(
         }
     }
 
-    // 4. Evaluate policies
-    let (key, _) = enforce_policies_and_decrypt_key(
-        token,
-        key_file,
-        wallet,
-        chain,
-        PolicyRequestType::SignTypedData,
-        None,
-        Some(typed_data_ctx),
-        index,
-        vault_path,
-    )?;
+    // 4. Evaluate policies, then release the key: a key-only wallet's own key, which its chain's
+    //    signer takes, or the key derived for the chain
+    let key = match &key_type {
+        ows_core::KeyType::KeyOnly(_) => {
+            enforce_policies(
+                &key_file,
+                &wallet.id,
+                chain,
+                PolicyRequestType::SignTypedData,
+                None,
+                Some(typed_data_ctx),
+                vault_path,
+            )?;
+            decrypt_wallet_secret(&key_file, &wallet, token)?
+        }
+        ows_core::KeyType::Mnemonic | ows_core::KeyType::PrivateKey => {
+            enforce_policies_and_decrypt_key(
+                token,
+                key_file,
+                wallet,
+                chain,
+                PolicyRequestType::SignTypedData,
+                None,
+                Some(typed_data_ctx),
+                index,
+                vault_path,
+            )?
+            .0
+        }
+    };
 
     // 5. Sign
     signer.verify_sign_message_address(key.expose(), address)?;
@@ -592,6 +611,22 @@ fn decrypt_key_from_api_key(
     let envelope: CryptoEnvelope = serde_json::from_value(envelope_value.clone())?;
     let secret = decrypt(&envelope, token)?;
     crate::ops::secret_to_signing_key(&secret, &wallet.key_type, chain_type, index)
+}
+
+/// The token's copy of a key-only wallet's own key, as the wallet holds it: nothing is derived.
+fn decrypt_wallet_secret(
+    key_file: &ApiKeyFile,
+    wallet: &EncryptedWallet,
+    token: &str,
+) -> Result<SecretBytes, OwsLibError> {
+    let envelope_value = key_file.wallet_secrets.get(&wallet.id).ok_or_else(|| {
+        OwsLibError::InvalidInput(format!(
+            "API key has no encrypted secret for wallet {}",
+            wallet.id
+        ))
+    })?;
+    let envelope: CryptoEnvelope = serde_json::from_value(envelope_value.clone())?;
+    Ok(decrypt(&envelope, token)?)
 }
 
 #[cfg(test)]
