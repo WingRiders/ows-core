@@ -4,6 +4,7 @@ pub mod cosmos;
 pub mod evm;
 pub mod filecoin;
 pub mod midnight;
+pub mod midnight_jubjub;
 pub mod nano;
 pub mod near;
 pub mod solana;
