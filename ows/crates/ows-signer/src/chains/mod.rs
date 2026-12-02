@@ -65,3 +65,38 @@ pub fn signer_for_chain(chain: &Chain) -> Result<Box<dyn ChainSigner>, SignerErr
 pub fn signer_for_chain_type(chain_type: ChainType) -> Result<Box<dyn ChainSigner>, SignerError> {
     signer_for_chain(&default_chain_for_type(chain_type))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ows_core::{KeyType, ALL_CHAIN_TYPES};
+
+    /// Only a signer that implements a typed-data form signs typed data; every other one keeps the
+    /// trait's refusal, before and after a key is released.
+    #[test]
+    fn every_chain_without_a_typed_data_form_refuses_it() {
+        for chain_type in ALL_CHAIN_TYPES {
+            if chain_type == ChainType::Evm {
+                continue;
+            }
+            let chain = default_chain_for_type(chain_type);
+            let signer = signer_for_chain(&chain).unwrap();
+            let refusals = [
+                signer
+                    .typed_data_context(&chain, &KeyType::Mnemonic, "{}")
+                    .unwrap_err(),
+                signer
+                    .sign_typed_data(&KeyType::Mnemonic, &[1; 32], "{}")
+                    .unwrap_err(),
+            ];
+            for refusal in refusals {
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains("typed data signing is only supported for EVM chains"),
+                    "{chain_type}: {refusal}"
+                );
+            }
+        }
+    }
+}

@@ -1,6 +1,4 @@
-use ows_signer::chains::EvmSigner;
 use ows_signer::signer_for_chain;
-use ows_signer::ChainSigner;
 
 use crate::{audit, parse_chain, CliError};
 
@@ -68,33 +66,37 @@ pub fn run(
         return print_result(&result, json_output);
     }
 
-    // Owner mode: resolve key directly (existing behavior)
     let chain = parse_chain(chain_str)?;
+
+    // Owner mode, typed data: the library hands it to the chain's signer.
+    if let Some(td_json) = typed_data.filter(|_| ows_lib::signs_typed_data(&chain)) {
+        let result = owner_typed_data(wallet_name, chain_str, td_json, index, address)?;
+        let outcome = audit::Outcome::Allowed;
+        log_signed(wallet_name, chain_str, kind, &actor, &outcome);
+        return print_result(&result, json_output);
+    }
+
+    // Owner mode: resolve key directly (existing behavior)
     let key = super::resolve_signing_key(wallet_name, chain.chain_type, index)?;
 
     let signer = signer_for_chain(&chain)?;
 
-    let output = if let Some(td_json) = typed_data {
-        if chain.chain_type != ows_core::ChainType::Evm {
-            return Err(CliError::InvalidArgs(
-                "--typed-data is only supported for EVM chains".into(),
-            ));
+    if typed_data.is_some() {
+        return Err(CliError::InvalidArgs(
+            "--typed-data is only supported for EVM chains".into(),
+        ));
+    }
+    let msg_bytes = match encoding {
+        "utf8" => message.as_bytes().to_vec(),
+        "hex" => hex::decode(message)
+            .map_err(|e| CliError::InvalidArgs(format!("invalid hex message: {e}")))?,
+        _ => {
+            return Err(CliError::InvalidArgs(format!(
+                "unsupported encoding: {encoding} (use 'utf8' or 'hex')"
+            )))
         }
-        ChainSigner::verify_sign_message_address(&*signer, key.expose(), address)?;
-        EvmSigner.sign_typed_data(key.expose(), td_json)?
-    } else {
-        let msg_bytes = match encoding {
-            "utf8" => message.as_bytes().to_vec(),
-            "hex" => hex::decode(message)
-                .map_err(|e| CliError::InvalidArgs(format!("invalid hex message: {e}")))?,
-            _ => {
-                return Err(CliError::InvalidArgs(format!(
-                    "unsupported encoding: {encoding} (use 'utf8' or 'hex')"
-                )))
-            }
-        };
-        signer.sign_message(key.expose(), &msg_bytes, address)?
     };
+    let output = signer.sign_message(key.expose(), &msg_bytes, address)?;
 
     // Encode per chain — Midnight prefixes the x-only pubkey to the BIP-340 signature; every other
     // chain returns the hex signature as-is.
@@ -107,6 +109,34 @@ pub fn run(
         &audit::Outcome::Allowed,
     );
     print_result(&result, json_output)
+}
+
+/// Sign typed data as the owner: the empty passphrase first, then the one the user gives, as
+/// [`super::resolve_signing_key`] resolves a key.
+fn owner_typed_data(
+    wallet_name: &str,
+    chain_str: &str,
+    typed_data: &str,
+    index: Option<u32>,
+    address: Option<&str>,
+) -> Result<ows_lib::SignResult, CliError> {
+    let sign = |passphrase: &str| {
+        ows_lib::sign_typed_data(
+            wallet_name,
+            chain_str,
+            typed_data,
+            Some(passphrase),
+            index,
+            address,
+            None,
+        )
+    };
+    match sign("") {
+        Err(ows_lib::OwsLibError::Crypto(_)) => {}
+        result => return Ok(result?),
+    }
+    let passphrase = super::read_passphrase();
+    Ok(sign(&passphrase)?)
 }
 
 /// Trace the signature this command just handed out — a message signature is a bearer artifact too,

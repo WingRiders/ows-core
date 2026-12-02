@@ -616,6 +616,7 @@ fn sign_hash_with_credential(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
@@ -656,6 +657,7 @@ pub fn sign_transaction(
         recovery_id: output.recovery_id,
         transaction,
         passed_through: signable_tx.passed_through,
+        signed_data: None,
     })
 }
 
@@ -915,11 +917,18 @@ pub fn sign_nep413_message(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
-/// Sign EIP-712 typed structured data. Returns hex-encoded signature.
-/// Only supported for EVM chains.
+/// Whether typed data can be signed for `chain`: its signer has a typed-data form. A network the
+/// signer does not know has none.
+pub fn signs_typed_data(chain: &ows_core::Chain) -> bool {
+    signer_for_chain(chain).is_ok_and(|signer| signer.signs_typed_data())
+}
+
+/// Sign typed structured data in the chain's typed-data form (EIP-712 on EVM chains). Returns the
+/// hex-encoded signature. A chain whose signer has no typed-data form refuses.
 ///
 /// Accepts either the owner's passphrase or an API token (`ows_key_...`).
 /// When a token is provided, policy enforcement occurs before signing.
@@ -935,7 +944,7 @@ pub fn sign_typed_data(
     let credential = passphrase.unwrap_or("");
     let chain = parse_chain(chain)?;
 
-    if chain.chain_type != ows_core::ChainType::Evm {
+    if !signs_typed_data(&chain) {
         return Err(OwsLibError::InvalidInput(
             "EIP-712 typed data signing is only supported for EVM chains".into(),
         ));
@@ -953,18 +962,14 @@ pub fn sign_typed_data(
         );
     }
 
-    let key = decrypt_signing_key(wallet, chain.chain_type, credential, index, vault_path)?;
+    // The signer checks the typed data before the key is decrypted, as on the token path.
+    let wallet = vault::load_wallet_by_name_or_id(wallet, vault_path)?;
     let signer = signer_for_chain(&chain)?;
+    signer.typed_data_context(&chain, &wallet.key_type, typed_data_json)?;
+    let key = decrypt_signing_key(&wallet.id, chain.chain_type, credential, index, vault_path)?;
     signer.verify_sign_message_address(key.expose(), address)?;
-    let evm_signer = ows_signer::chains::EvmSigner;
-    let output = evm_signer.sign_typed_data(key.expose(), typed_data_json)?;
-
-    Ok(SignResult {
-        signature: hex::encode(&output.signature),
-        recovery_id: output.recovery_id,
-        transaction: None,
-        passed_through: false,
-    })
+    let signed = signer.sign_typed_data(&wallet.key_type, key.expose(), typed_data_json)?;
+    Ok(SignResult::typed_data(signed))
 }
 
 /// Sign and broadcast a transaction. Returns the transaction hash.
@@ -4045,6 +4050,29 @@ mod tests {
             err_msg.contains("only supported for EVM"),
             "expected EVM-only error, got: {err_msg}"
         );
+
+        // Refused before any wallet or token is looked up and any key is decrypted.
+        for (wallet, credential) in [
+            (w.id.as_str(), "wrong"),
+            ("no-such-wallet", "pass"),
+            (&w.id, "ows_key_no-such-token"),
+        ] {
+            let err = sign_typed_data(
+                wallet,
+                "solana",
+                typed_data,
+                Some(credential),
+                None,
+                None,
+                Some(vault),
+            )
+            .unwrap_err();
+            assert!(matches!(err, OwsLibError::InvalidInput(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                "invalid input: EIP-712 typed data signing is only supported for EVM chains"
+            );
+        }
     }
 
     #[test]

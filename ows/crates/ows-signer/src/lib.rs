@@ -19,7 +19,7 @@ pub use crypto::{
 pub use curve::Curve;
 pub use hd::{DerivedKey, HdDeriver};
 pub use mnemonic::{Mnemonic, MnemonicStrength};
-pub use traits::{ChainSigner, SignOutput, SignerError};
+pub use traits::{ChainSigner, SignOutput, SignerError, TypedDataSignature};
 pub use zeroizing::SecretBytes;
 
 use key_cache::KeyCache;

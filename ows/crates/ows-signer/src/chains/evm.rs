@@ -1,7 +1,8 @@
 use crate::curve::Curve;
-use crate::traits::{ChainSigner, SignOutput, SignerError};
+use crate::traits::{ChainSigner, SignOutput, SignerError, TypedDataSignature};
 use k256::ecdsa::SigningKey;
-use ows_core::ChainType;
+use ows_core::policy::TypedDataContext;
+use ows_core::{Chain, ChainType, KeyType};
 use sha3::{Digest, Keccak256};
 
 /// EVM (Ethereum-compatible) chain signer.
@@ -314,15 +315,112 @@ impl ChainSigner for EvmSigner {
         Ok(output)
     }
 
+    fn signs_typed_data(&self) -> bool {
+        true
+    }
+
+    /// EIP-712: the domain's `verifyingContract`, `chainId`, `name` and `version`, and the
+    /// `primaryType`, read from the parsed typed data.
+    fn typed_data_context(
+        &self,
+        _chain: &Chain,
+        _key: &KeyType,
+        typed_data_json: &str,
+    ) -> Result<TypedDataContext, SignerError> {
+        let parsed = crate::eip712::parse_typed_data(typed_data_json)?;
+        let domain_str = |name: &str| {
+            parsed
+                .domain
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        };
+        Ok(TypedDataContext {
+            verifying_contract: domain_str("verifyingContract"),
+            domain_chain_id: parsed.domain.get("chainId").and_then(domain_chain_id),
+            primary_type: parsed.primary_type.clone(),
+            domain_name: domain_str("name"),
+            domain_version: domain_str("version"),
+            raw_json: typed_data_json.to_string(),
+        })
+    }
+
+    fn sign_typed_data(
+        &self,
+        _key: &KeyType,
+        private_key: &[u8],
+        typed_data_json: &str,
+    ) -> Result<TypedDataSignature, SignerError> {
+        Ok(TypedDataSignature::of(EvmSigner::sign_typed_data(
+            self,
+            private_key,
+            typed_data_json,
+        )?))
+    }
+
     fn default_derivation_path(&self, index: u32) -> String {
         format!("m/44'/60'/0'/0/{}", index)
     }
+}
+
+/// An EIP-712 `domain.chainId`, written as a decimal string ("8453") or a number (8453).
+fn domain_chain_id(v: &serde_json::Value) -> Option<u64> {
+    v.as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| v.as_u64())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use k256::ecdsa::signature::hazmat::PrehashVerifier;
+
+    const MAIL: &str = r#"{
+        "types": {
+            "EIP712Domain": [
+                {"name": "name", "type": "string"}, {"name": "version", "type": "string"},
+                {"name": "chainId", "type": "uint256"}, {"name": "verifyingContract", "type": "address"}
+            ],
+            "Mail": [{"name": "contents", "type": "string"}]
+        },
+        "primaryType": "Mail",
+        "domain": {"name": "Ether Mail", "version": "1", "chainId": "8453",
+                   "verifyingContract": "0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC"},
+        "message": {"contents": "Hello, Bob!"}
+    }"#;
+
+    #[test]
+    fn typed_data_through_the_trait_is_eip712() {
+        let signer: &dyn ChainSigner = &EvmSigner;
+        let chain = ows_core::parse_chain("base").unwrap();
+        let context = signer
+            .typed_data_context(&chain, &KeyType::Mnemonic, MAIL)
+            .unwrap();
+        assert_eq!(
+            context,
+            TypedDataContext {
+                verifying_contract: Some("0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC".into()),
+                domain_chain_id: Some(8453),
+                primary_type: "Mail".into(),
+                domain_name: Some("Ether Mail".into()),
+                domain_version: Some("1".into()),
+                raw_json: MAIL.into(),
+            }
+        );
+        assert!(signer
+            .typed_data_context(&chain, &KeyType::Mnemonic, "{}")
+            .is_err());
+
+        let key = hex::decode("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318")
+            .unwrap();
+        let signed = signer
+            .sign_typed_data(&KeyType::Mnemonic, &key, MAIL)
+            .unwrap();
+        assert!(signed.signed_data.is_none());
+        let direct = EvmSigner.sign_typed_data(&key, MAIL).unwrap();
+        assert_eq!(signed.output.signature, direct.signature);
+        assert_eq!(signed.output.recovery_id, direct.recovery_id);
+    }
 
     #[test]
     fn test_known_privkey_to_address() {

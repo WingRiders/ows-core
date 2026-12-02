@@ -1,5 +1,5 @@
 use ows_core::ChainType;
-use ows_signer::SignOutput;
+use ows_signer::{SignOutput, TypedDataSignature};
 use serde::{Deserialize, Serialize};
 
 use crate::error::OwsLibError;
@@ -38,6 +38,11 @@ pub struct SignResult {
     /// or claim). Said outright so the caller need not compare bytes to find out; left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passed_through: bool,
+    /// The typed data as it was signed, in the form the chain transmits it, when the chain's
+    /// signer completed it before signing rather than signing the caller's typed data as given.
+    /// `None` for every other signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_data: Option<String>,
 }
 
 /// Byte length of a Midnight message signature's x-only BIP-340 public key prefix.
@@ -91,6 +96,7 @@ impl SignResult {
             recovery_id,
             transaction: None,
             passed_through: false,
+            signed_data: None,
         }
     }
 
@@ -101,7 +107,20 @@ impl SignResult {
             recovery_id: None,
             transaction: None,
             passed_through: false,
+            signed_data: None,
         })
+    }
+
+    /// A typed-data signature: hex of the bare signature, and the typed data as signed when the
+    /// chain's signer completed it.
+    pub fn typed_data(signed: TypedDataSignature) -> Self {
+        Self {
+            signature: hex::encode(&signed.output.signature),
+            recovery_id: signed.output.recovery_id,
+            transaction: None,
+            passed_through: false,
+            signed_data: signed.signed_data,
+        }
     }
 }
 
@@ -204,6 +223,7 @@ mod tests {
             recovery_id: None,
             transaction: Some("00".into()),
             passed_through: true,
+            signed_data: None,
         };
         let json = serde_json::to_value(&passed).unwrap();
         assert_eq!(json["passed_through"], true, "{json}");

@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ows_core::{ApiKeyFile, EncryptedWallet, OwsError, PolicyRequestType};
-use ows_signer::{
-    decrypt, eip712, encrypt_with_hkdf, signer_for_chain, ChainSigner, CryptoEnvelope, SecretBytes,
-};
+use ows_signer::{decrypt, encrypt_with_hkdf, signer_for_chain, CryptoEnvelope, SecretBytes};
 
 use crate::error::OwsLibError;
 use crate::key_store;
@@ -142,6 +140,7 @@ pub fn sign_with_api_key(
         recovery_id: output.recovery_id,
         transaction,
         passed_through: signable_tx.passed_through,
+        signed_data: None,
     })
 }
 
@@ -226,6 +225,7 @@ pub fn sign_nep413_message_with_api_key(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
@@ -266,14 +266,15 @@ pub fn sign_hash_with_api_key(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
-/// Sign EIP-712 typed data using an API token (agent mode).
+/// Sign typed data using an API token (agent mode).
 ///
-/// EVM-only. Parses the typed data JSON before policy evaluation so that
-/// the structured `TypedDataContext` is available to declarative rules and
-/// executable policies.
+/// The chain's signer checks the typed data and describes it before policy evaluation, so the
+/// structured `TypedDataContext` is available to declarative rules and executable policies; a
+/// chain whose signer has no typed-data form refuses here.
 pub fn sign_typed_data_with_api_key(
     token: &str,
     wallet_name_or_id: &str,
@@ -283,8 +284,8 @@ pub fn sign_typed_data_with_api_key(
     address: Option<&str>,
     vault_path: Option<&Path>,
 ) -> Result<crate::types::SignResult, OwsLibError> {
-    // 1. EVM-only gate — cheapest check first
-    if chain.chain_type != ows_core::ChainType::Evm {
+    // 1. Typed-data gate — cheapest check first
+    if !crate::ops::signs_typed_data(chain) {
         return Err(OwsLibError::InvalidInput(
             "EIP-712 typed data signing is only supported for EVM chains".into(),
         ));
@@ -292,13 +293,16 @@ pub fn sign_typed_data_with_api_key(
 
     // 2. Token lookup + expiry + wallet scope
     let (key_file, wallet) = load_authorized_wallet(token, wallet_name_or_id, vault_path)?;
+    let key_type = wallet.key_type.clone();
 
-    // 3. Parse typed data early — validates JSON and extracts domain fields
-    let parsed = eip712::parse_typed_data(typed_data_json)?;
+    // 3. The chain's signer checks the typed data and builds its TypedDataContext (no
+    //    TransactionContext — typed data is not a transaction)
+    let signer = signer_for_chain(chain)?;
+    let typed_data_ctx = signer.typed_data_context(chain, &key_type, typed_data_json)?;
 
     // 3b. Validate domain.chainId matches the requested chain (if present)
     // Prevents bypassing AllowedChains by submitting typed data with a different chainId
-    if let Some(domain_chain_id) = parsed.domain.get("chainId").and_then(parse_domain_chain_id) {
+    if let Some(domain_chain_id) = typed_data_ctx.domain_chain_id {
         let expected_chain_id = chain
             .evm_chain_id_u64()
             .map_err(OwsLibError::InvalidInput)?;
@@ -310,29 +314,7 @@ pub fn sign_typed_data_with_api_key(
         }
     }
 
-    // 4. Build TypedDataContext (no TransactionContext — typed data is not a transaction)
-    let typed_data_ctx = ows_core::policy::TypedDataContext {
-        verifying_contract: parsed
-            .domain
-            .get("verifyingContract")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        domain_chain_id: parsed.domain.get("chainId").and_then(parse_domain_chain_id),
-        primary_type: parsed.primary_type.clone(),
-        domain_name: parsed
-            .domain
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        domain_version: parsed
-            .domain
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        raw_json: typed_data_json.to_string(),
-    };
-
-    // 5. Evaluate policies
+    // 4. Evaluate policies
     let (key, _) = enforce_policies_and_decrypt_key(
         token,
         key_file,
@@ -345,17 +327,10 @@ pub fn sign_typed_data_with_api_key(
         vault_path,
     )?;
 
-    // 6. Sign
-    let evm_signer = ows_signer::chains::EvmSigner;
-    evm_signer.verify_sign_message_address(key.expose(), address)?;
-    let output = evm_signer.sign_typed_data(key.expose(), typed_data_json)?;
-
-    Ok(crate::types::SignResult {
-        signature: hex::encode(&output.signature),
-        recovery_id: output.recovery_id,
-        transaction: None,
-        passed_through: false,
-    })
+    // 5. Sign
+    signer.verify_sign_message_address(key.expose(), address)?;
+    let signed = signer.sign_typed_data(&key_type, key.expose(), typed_data_json)?;
+    Ok(crate::types::SignResult::typed_data(signed))
 }
 
 /// Token → key file lookup, expiry check, wallet load + scope check.
@@ -524,14 +499,6 @@ pub(crate) fn enforce_effect_policies(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Parse a serde_json Value as a u64 chain ID.
-/// Handles both string ("8453") and number (8453) representations.
-fn parse_domain_chain_id(v: &serde_json::Value) -> Option<u64> {
-    v.as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| v.as_u64())
-}
 
 fn noop_spending_context(date: &str) -> ows_core::policy::SpendingContext {
     ows_core::policy::SpendingContext {
@@ -1314,6 +1281,19 @@ mod tests {
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(err_msg.contains("EVM"));
+
+        // Refused before the token is looked up.
+        let err = sign_typed_data_with_api_key(
+            "ows_key_no-such-token",
+            "test-wallet",
+            &chain,
+            &test_typed_data_json(),
+            None,
+            None,
+            Some(&vault),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), err_msg);
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub fn run(
             signature: hex::encode(&output.signature),
             recovery_id: output.recovery_id,
             transaction,
+            signed_data: None,
             passed_through: signable_tx.passed_through,
         },
         json_output,
@@ -114,6 +115,7 @@ mod tests {
             recovery_id: None,
             transaction: Some("6d69646e69676874".into()),
             passed_through: true,
+            signed_data: None,
         }
     }
 
