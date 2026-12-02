@@ -671,6 +671,35 @@ mod tests {
     }
 
     #[test]
+    fn an_executable_reads_the_typed_data_chain_extra() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("stdin.json");
+        let (policy, _script_dir) = executable_policy(
+            "chain-extra",
+            &format!(
+                "#!/bin/sh\ncat > {}\necho '{{\"allow\": true}}'\n",
+                seen.display()
+            ),
+            None,
+        );
+        let mut ctx = base_context();
+        ctx.request_type = PolicyRequestType::SignTypedData;
+        ctx.transaction = None;
+        ctx.typed_data = Some(TypedDataContext {
+            chain_extra: Some(serde_json::json!({"fields": {"amount": "300000"}})),
+            ..typed_data_context(None)
+        });
+
+        assert!(evaluate_policies(&[policy], &ctx).allow);
+        let input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+        assert_eq!(
+            input["typed_data"]["chain_extra"]["fields"]["amount"],
+            "300000"
+        );
+    }
+
+    #[test]
     fn a_policy_without_a_timeout_gets_the_default() {
         let (policy, _dir) = executable_policy("default", "#!/bin/sh\n", None);
         assert_eq!(policy.timeout(), DEFAULT_TIMEOUT);
@@ -686,6 +715,7 @@ mod tests {
             domain_name: Some("Permit2".into()),
             domain_version: Some("1".into()),
             raw_json: "{}".into(),
+            chain_extra: None,
         }
     }
 

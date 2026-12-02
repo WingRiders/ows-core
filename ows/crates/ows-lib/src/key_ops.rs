@@ -1537,6 +1537,7 @@ typed_data = payload.get("typed_data") or {{}}
 
 if (typed_data.get("raw_json") == {typed_data_json:?}
         and "transaction" not in payload
+        and "chain_extra" not in typed_data
         and payload.get("request_type") == "sign_typed_data"):
     print('{{"allow": true}}')
 else:

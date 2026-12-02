@@ -342,6 +342,7 @@ impl ChainSigner for EvmSigner {
             domain_name: domain_str("name"),
             domain_version: domain_str("version"),
             raw_json: typed_data_json.to_string(),
+            chain_extra: None,
         })
     }
 
@@ -405,6 +406,7 @@ mod tests {
                 domain_name: Some("Ether Mail".into()),
                 domain_version: Some("1".into()),
                 raw_json: MAIL.into(),
+                chain_extra: None,
             }
         );
         assert!(signer
