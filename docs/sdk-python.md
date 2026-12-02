@@ -129,7 +129,7 @@ wallet = get_wallet("agent-treasury")
 
 #### `delete_wallet(name_or_id, vault_path=None)`
 
-Delete a wallet from the vault.
+Delete a wallet from the vault. The API keys made for it stay, each with its encrypted copy of the wallet's secret, until they are revoked (`revoke_api_key`).
 
 ```python
 delete_wallet("agent-treasury")

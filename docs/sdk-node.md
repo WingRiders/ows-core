@@ -159,7 +159,7 @@ const wallet = getWallet("agent-treasury");
 
 #### `deleteWallet(nameOrId, vaultPath?)`
 
-Delete a wallet from the vault.
+Delete a wallet from the vault. The API keys made for it stay, each with its encrypted copy of the wallet's secret, until they are revoked (`revokeApiKey`).
 
 ```javascript
 deleteWallet("agent-treasury");

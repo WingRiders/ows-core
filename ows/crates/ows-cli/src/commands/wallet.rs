@@ -162,7 +162,20 @@ pub fn export(wallet_name: &str) -> Result<(), CliError> {
 pub fn delete(wallet_name: &str, confirm: bool) -> Result<(), CliError> {
     if !confirm {
         eprintln!("To delete a wallet, pass --confirm.");
-        eprintln!("Consider exporting it first: ows wallet export --wallet {wallet_name}");
+        match ows_lib::get_wallet(wallet_name, None)
+            .ok()
+            .and_then(|info| info.key)
+        {
+            Some(key) => {
+                eprintln!("{DELETES_KEY_ONLY}");
+                if let Some(bind) = &key.bind {
+                    eprintln!("{}", still_registered(bind));
+                }
+            }
+            None => {
+                eprintln!("Consider exporting it first: ows wallet export --wallet {wallet_name}")
+            }
+        }
         return Err(CliError::InvalidArgs(
             "--confirm is required to delete a wallet".into(),
         ));
@@ -173,7 +186,53 @@ pub fn delete(wallet_name: &str, confirm: bool) -> Result<(), CliError> {
     audit::log_wallet_deleted(&info.id, &info.name);
 
     println!("Wallet deleted: {} ({})", info.id, info.name);
+    if let Some(bind) = info.key.as_ref().and_then(|key| key.bind.as_deref()) {
+        eprintln!("{}", still_registered(bind));
+    }
+    // The wallet is gone either way: keys that cannot be listed are a warning, not a failed delete.
+    match ows_lib::key_store::list_api_keys(None) {
+        Ok(keys) => {
+            let naming: Vec<&str> = keys
+                .iter()
+                .filter(|key| key.wallet_ids.contains(&info.id))
+                .map(|key| key.id.as_str())
+                .collect();
+            if !naming.is_empty() {
+                eprintln!("{}", still_held(&naming));
+            }
+        }
+        Err(e) => eprintln!(
+            "warning: the API keys could not be listed ({e}). Any made for this wallet still holds an \
+             encrypted copy of its secret until it is revoked (`ows key revoke`)."
+        ),
+    }
     Ok(())
+}
+
+/// What deleting a wallet leaves in the files of the API keys `ids`, which name it.
+fn still_held(ids: &[&str]) -> String {
+    format!(
+        "note: API key files still hold an encrypted copy of this wallet's secret until they are \
+         revoked (`ows key revoke --id <ID> --confirm`):\n  {}",
+        ids.join("\n  ")
+    )
+}
+
+/// What deleting a key-only wallet does to its key.
+const DELETES_KEY_ONLY: &str =
+    "Its key cannot be exported, and deleting the wallet deletes the owner's copy of it. Each API key \
+     made for the wallet keeps a copy, encrypted under its token, until it is revoked (`ows key \
+     list`, `ows key revoke`).";
+
+/// What deleting a bound key leaves behind. Its authority lives where it was registered, at its
+/// binding (a grant, a contract's key set), not in the vault, and OWS reads no chain to see whether
+/// that registration was removed, so it warns every time.
+fn still_registered(bind: &str) -> String {
+    format!(
+        "warning: this key is bound to {bind}. Deleting it does not revoke it: a grant or \
+         registration made for it there stays on chain until it is revoked there, and OWS cannot \
+         check whether it has been."
+    )
 }
 
 pub fn rename(wallet_name: &str, new_name: &str) -> Result<(), CliError> {
@@ -222,4 +281,25 @@ pub fn list(json_output: bool) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deleting touches no API key file, so the key is not gone while one was made for the wallet.
+    #[test]
+    fn deleting_a_key_only_wallet_says_that_its_api_keys_keep_the_key() {
+        assert!(DELETES_KEY_ONLY.contains("API key"), "{DELETES_KEY_ONLY}");
+        assert!(DELETES_KEY_ONLY.contains("revoke"), "{DELETES_KEY_ONLY}");
+        assert!(!DELETES_KEY_ONLY.contains("gone"), "{DELETES_KEY_ONLY}");
+    }
+
+    #[test]
+    fn deleting_a_bound_key_warns_that_its_registration_stays_until_revoked() {
+        let warning = still_registered("midnight:stagenet:1111");
+        assert!(warning.starts_with("warning: this key is bound to midnight:stagenet:1111."));
+        assert!(warning.contains("does not revoke it"));
+        assert!(warning.contains("cannot check"));
+    }
 }

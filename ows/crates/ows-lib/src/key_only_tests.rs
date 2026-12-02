@@ -8,7 +8,7 @@ use ows_signer::chains::midnight_jubjub::JubjubKey;
 use ows_signer::{decrypt, CryptoEnvelope};
 
 use crate::error::OwsLibError;
-use crate::{key_ops, ops, policy_store, vault, WalletInfo};
+use crate::{key_ops, key_store, ops, policy_store, vault, WalletInfo};
 
 pub(crate) fn create(vault: &Path, name: &str) -> WalletInfo {
     create_bound(vault, name, BIND)
@@ -260,6 +260,49 @@ fn its_key_is_never_exported_or_replaced_but_the_wallet_can_be_deleted() {
 
     ops::delete_wallet("treasury-agent", vault).unwrap();
     assert!(ops::list_wallets(vault).unwrap().is_empty());
+}
+
+/// Deleting a wallet, of any kind, touches no API key file: its copy of the secret stays, and whoever
+/// has the file and its token reads it, though OWS signs nothing with it any more.
+#[test]
+fn deleting_a_wallet_leaves_its_api_keys_with_their_copy_until_they_are_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Some(dir.path());
+    let wallet = create_bound(dir.path(), "treasury-agent", BIND);
+    let (policy_id, marker) = save_marker_policy(dir.path());
+    let (token, key_file) = key_ops::create_api_key(
+        "agent",
+        &["treasury-agent".into()],
+        &[policy_id],
+        "",
+        None,
+        vault,
+    )
+    .unwrap();
+
+    ops::delete_wallet("treasury-agent", vault).unwrap();
+    let draft = format!(
+        r#"{{"chain":"midnight:stagenet","account":"{}","grants":[{{}}]}}"#,
+        "11".repeat(32)
+    );
+    for wallet in ["treasury-agent", &wallet.id] {
+        let chain = "midnight:stagenet";
+        assert!(matches!(
+            ops::sign_typed_data(wallet, chain, &draft, Some(&token), None, None, vault),
+            Err(OwsLibError::WalletNotFound(_))
+        ));
+    }
+    assert!(!marker.exists());
+
+    let kept = key_store::load_api_key(&key_file.id, vault).unwrap();
+    let copy: CryptoEnvelope =
+        serde_json::from_value(kept.wallet_secrets[&wallet.id].clone()).unwrap();
+    let secret = decrypt(&copy, &token).unwrap();
+    let held = JubjubKey::from_secret(secret.expose()).unwrap();
+    assert_eq!(hex::encode(held.public_key().unwrap()), public_key(&wallet));
+
+    key_store::delete_api_key(&key_file.id, vault).unwrap();
+    assert!(key_store::list_api_keys(vault).unwrap().is_empty());
 }
 
 #[test]

@@ -104,6 +104,7 @@ Delete the API key file. The encrypted secret copy is gone. `SHA256(T)` matches 
 | Token + disk access | Can decrypt, but requires bypassing OWS process entirely |
 | Owner passphrase changed | API keys unaffected (independently encrypted) |
 | API key revoked | Encrypted copy deleted — token decrypts nothing |
+| Wallet deleted | API keys made for it keep their encrypted copies until they are revoked |
 | Multiple API keys | Independent encrypted copies; revoking one doesn't affect others |
 
 ## Declarative Policy Rules

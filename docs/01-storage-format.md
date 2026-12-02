@@ -133,7 +133,7 @@ Each API key is stored as a JSON file in `~/.ows/keys/`. The key file contains m
 
 The `keys/` directory and its contents use the same strict permissions as `wallets/` (`700` for the directory, `600` for files) because `wallet_secrets` contains encrypted key material and `token_hash` must be protected against local reads.
 
-Revoking an API key means deleting the key file. The encrypted secret copies are destroyed. The original wallet file and other API keys are unaffected.
+Revoking an API key means deleting the key file. The encrypted secret copies are destroyed. The original wallet file and other API keys are unaffected. Deleting a wallet is the reverse: it deletes the wallet file only, and every API key made for the wallet keeps its encrypted copy until that key is revoked.
 
 ### Crypto Object
 

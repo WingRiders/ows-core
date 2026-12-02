@@ -102,6 +102,25 @@ List all wallets in the vault.
 ows wallet list
 ```
 
+### `ows wallet delete`
+
+Delete a wallet from the vault. Without `--confirm` nothing is deleted, and the command says what would be lost.
+
+```bash
+ows wallet delete --wallet "my-wallet" --confirm
+```
+
+Deleting a wallet leaves the API keys made for it: each key file keeps its own copy of the wallet's secret, encrypted under that key's token, until the key is revoked. OWS signs nothing with such a key once the wallet is gone, but whoever has the file and its token can decrypt the copy. So revoke the wallet's keys as well (`ows key list` shows which wallets each key is for, `ows key revoke` deletes one). After the delete the command names them, on stderr, and prints nothing of the kind if no key names the wallet:
+
+```
+note: API key files still hold an encrypted copy of this wallet's secret until they are revoked (`ows key revoke --id <ID> --confirm`):
+  7a2f1b3c-4d5e-6f7a-8b9c-0d1e2f3a4b5c
+```
+
+A key that names other wallets too is revoked for all of them.
+
+A key-only wallet cannot be exported first. Deleting a bound one warns that this does not revoke its key where it was registered: a grant or registration made for it stays on chain until it is revoked there.
+
 ### `ows wallet info`
 
 Show vault path and supported chains.
