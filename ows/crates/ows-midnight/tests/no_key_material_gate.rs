@@ -34,7 +34,10 @@ use std::path::{Path, PathBuf};
 /// `derive_secret_key`, `zswap_secret_keys_from_seed`, `shielded_keys_for`), a secret-bearing key
 /// type (`MidnightRoleSeeds`, `ZswapSecretKeys`, `DustSecretKey`), or a builder of spend preimages
 /// (`build_preimage_`), which carry the secret key as a proof witness — fee sizing gets mock-proven
-/// sections from the provider instead. All of these now live only in ows-signer.
+/// sections from the provider instead. A key-only wallet's JubJub key is covered the same way: its
+/// key type (`JubjubKey`), a freshly generated key (`GeneratedKey`, `key_only::generate`) and the
+/// two signings that take its secret (`sign_authorisation`, `sign_grant_request`). All of these now
+/// live only in ows-signer.
 const FORBIDDEN_MARKERS: &[&str] = &[
     "SecretBytes",
     "decode_keys",
@@ -45,6 +48,11 @@ const FORBIDDEN_MARKERS: &[&str] = &[
     "DustSecretKey",
     "shielded_keys_for",
     "build_preimage_",
+    "JubjubKey",
+    "GeneratedKey",
+    "key_only::generate",
+    "sign_authorisation",
+    "sign_grant_request",
 ];
 
 /// Recursively collect every `.rs` file under `dir`.
