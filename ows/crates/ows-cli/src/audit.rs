@@ -81,6 +81,68 @@ pub fn log_vault_event(operation: &str, details: Option<String>) {
     });
 }
 
+/// Unicode's line and paragraph separators (Zl, Zp) and its format characters (Cf), the bidi
+/// controls among them, as first and last of each range (Unicode 16).
+const FORMAT_CHARACTERS: [(char, char); 21] = [
+    ('\u{AD}', '\u{AD}'),
+    ('\u{600}', '\u{605}'),
+    ('\u{61C}', '\u{61C}'),
+    ('\u{6DD}', '\u{6DD}'),
+    ('\u{70F}', '\u{70F}'),
+    ('\u{890}', '\u{891}'),
+    ('\u{8E2}', '\u{8E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// Text from outside OWS (a name, a policy's answer, a node's) as it goes into a
+/// record's `details`: `%`, `,`, `=`, control characters, line separators and format characters are
+/// percent-encoded, so the text can neither end its own field or line, nor add another, nor change
+/// the order a viewer shows the record in, and decodes back to what it was.
+fn encoded(text: &str) -> String {
+    let is_format = |ch| {
+        FORMAT_CHARACTERS
+            .iter()
+            .any(|(first, last)| (*first..=*last).contains(&ch))
+    };
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '%' | ',' | '=') || ch.is_control() || is_format(ch) {
+            for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Policy ids as a record lists them: separated by spaces, so a space inside one is encoded too;
+/// `none` when there are none.
+fn policy_list(policy_ids: &[String]) -> String {
+    if policy_ids.is_empty() {
+        return "none".to_string();
+    }
+    policy_ids
+        .iter()
+        .map(|id| encoded(id).replace(' ', "%20"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// How the caller proved its authority for a signing operation, recorded so the trail separates what
 /// a human did from what an autonomous agent did under a minted token.
 pub enum Actor {
@@ -127,10 +189,12 @@ impl Outcome<'_> {
             Outcome::Allowed => "outcome=allowed".to_string(),
             Outcome::Denied { policy_id, reason } => {
                 let reason = if reason.len() > MAX_REASON {
-                    format!("{}…", &reason[..reason.floor_char_boundary(MAX_REASON)])
+                    let cut = &reason[..reason.floor_char_boundary(MAX_REASON)];
+                    format!("{}…", encoded(cut))
                 } else {
-                    (*reason).to_string()
+                    encoded(reason)
                 };
+                let policy_id = encoded(policy_id);
                 format!("outcome=denied, policy={policy_id}, reason={reason}")
             }
         }
@@ -185,7 +249,7 @@ pub fn log_wallet_deleted(wallet_id: &str, name: &str) {
         "delete_wallet",
         None,
         None,
-        Some(format!("name={name}")),
+        Some(format!("name={}", encoded(name))),
     );
 }
 
@@ -196,8 +260,14 @@ pub fn log_wallet_renamed(wallet_id: &str, old_name: &str, new_name: &str) {
         "rename_wallet",
         None,
         None,
-        Some(format!("{old_name} -> {new_name}")),
+        Some(renamed_details(old_name, new_name)),
     );
+}
+
+/// `<old> -> <new>`, with `>` encoded inside the names, so neither can stand in for the arrow.
+fn renamed_details(old_name: &str, new_name: &str) -> String {
+    let name = |name: &str| encoded(name).replace('>', "%3E");
+    format!("{} -> {}", name(old_name), name(new_name))
 }
 
 /// Convenience: log a broadcast event.
@@ -207,7 +277,7 @@ pub fn log_broadcast(wallet_id: &str, chain_id: &str, tx_hash: &str) {
         "broadcast_transaction",
         Some(chain_id),
         None,
-        Some(format!("tx_hash={tx_hash}")),
+        Some(format!("tx_hash={}", encoded(tx_hash))),
     );
 }
 
@@ -263,18 +333,18 @@ pub fn log_message_signed(
 /// a policy into enforcement, so the trail records which wallets it reaches and under which policies.
 /// The token is never recorded.
 pub fn log_api_key_created(key_id: &str, name: &str, wallet_ids: &[String], policy_ids: &[String]) {
-    let policies = if policy_ids.is_empty() {
-        "none".to_string()
-    } else {
-        policy_ids.join(" ")
-    };
+    let details = format!(
+        "key_id={key_id}, name={}, policies={}",
+        encoded(name),
+        policy_list(policy_ids)
+    );
     for wallet_id in wallet_ids {
         log_wallet_event(
             wallet_id,
             "create_api_key",
             None,
             None,
-            Some(format!("key_id={key_id}, name={name}, policies={policies}")),
+            Some(details.clone()),
         );
     }
 }
@@ -287,7 +357,7 @@ pub fn log_api_key_revoked(key_id: &str, name: &str, wallet_ids: &[String]) {
             "revoke_api_key",
             None,
             None,
-            Some(format!("key_id={key_id}, name={name}")),
+            Some(format!("key_id={key_id}, name={}", encoded(name))),
         );
     }
 }
@@ -298,7 +368,9 @@ pub fn log_policy_registered(policy_id: &str, name: &str, rule_count: usize, exe
     log_vault_event(
         "create_policy",
         Some(format!(
-            "policy_id={policy_id}, name={name}, rules={rule_count}, executable={executable}"
+            "policy_id={}, name={}, rules={rule_count}, executable={executable}",
+            encoded(policy_id),
+            encoded(name)
         )),
     );
 }
@@ -308,7 +380,11 @@ pub fn log_policy_registered(policy_id: &str, name: &str, rule_count: usize, exe
 pub fn log_policy_deleted(policy_id: &str, name: &str) {
     log_vault_event(
         "delete_policy",
-        Some(format!("policy_id={policy_id}, name={name}")),
+        Some(format!(
+            "policy_id={}, name={}",
+            encoded(policy_id),
+            encoded(name)
+        )),
     );
 }
 
@@ -516,6 +592,64 @@ mod tests {
         let described = denial(&denied).unwrap().describe();
         assert!(described.ends_with('…'));
         assert!(described.len() < MAX_REASON * 2);
+    }
+
+    /// The details split the way a reader splits them: into fields at `, `, then at the first `=`.
+    fn fields(details: &str) -> Vec<(&str, &str)> {
+        details
+            .split(", ")
+            .map(|field| field.split_once('=').unwrap_or((field, "")))
+            .collect()
+    }
+
+    /// Text a policy or a name supplies stays inside its own field, and must not read as a verdict.
+    #[test]
+    fn text_from_outside_neither_adds_nor_closes_a_field() {
+        let forged = "Mail, outcome=denied, policy=spend-cap";
+        let encoded = "Mail%2C outcome%3Ddenied%2C policy%3Dspend-cap";
+        let denied = Outcome::Denied {
+            policy_id: forged,
+            reason: "5,000 over\n, outcome=allowed",
+        }
+        .describe();
+        assert_eq!(
+            fields(&denied),
+            [
+                ("outcome", "denied"),
+                ("policy", encoded),
+                ("reason", "5%2C000 over%0A%2C outcome%3Dallowed"),
+            ]
+        );
+
+        assert_eq!(
+            renamed_details("a -> b", "c, d=e"),
+            "a -%3E b -> c%2C d%3De"
+        );
+    }
+
+    /// A record is one line of text to whoever reads the log, in a viewer that breaks lines at
+    /// U+2028 or applies a bidi control as well.
+    #[test]
+    fn line_separators_and_format_characters_are_encoded() {
+        let forged = "a\u{2028}b\u{2029}c\u{202E}d\u{2066}e\u{200F}f\u{FEFF}g\u{E0001}h\u{85}i";
+        assert_eq!(
+            encoded(forged),
+            "a%E2%80%A8b%E2%80%A9c%E2%80%AEd%E2%81%A6e%E2%80%8Ff%EF%BB%BFg%F3%A0%80%81h%C2%85i"
+        );
+        // Each range at its ends, and the character after it, which is not one.
+        for (first, last) in FORMAT_CHARACTERS {
+            assert!(encoded(&first.to_string()).starts_with('%'));
+            assert!(encoded(&last.to_string()).starts_with('%'));
+            let next = char::from_u32(last as u32 + 1).unwrap();
+            assert_eq!(encoded(&next.to_string()), next.to_string());
+        }
+        for text in [
+            "Čeština, 中文",
+            "400 000 > 300 000 ✓",
+            "a\u{A0}b\u{2027}c\u{202F}d",
+        ] {
+            assert_eq!(encoded(text), text.replace(',', "%2C"));
+        }
     }
 
     /// The cut lands on a character boundary: byte `MAX_REASON` falls inside a two-byte `ñ` here, and

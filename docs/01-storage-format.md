@@ -220,12 +220,14 @@ Signing and broadcasting are recorded separately, because they are separable: a 
 
 A command that both signs and broadcasts (`sign send-tx`) writes both records: a policy gates the signing, so recording only the broadcast would leave the signing half invisible — and a refused attempt invisible entirely.
 
+`details` is a flat list of `name=value` fields separated by `, `. Text OWS did not make itself (names, policy ids, a policy's reason, a node's transaction hash) has `%`, `,`, `=`, control characters, line and paragraph separators (U+2028, U+2029) and format characters (Unicode's Cf, the bidi controls among them) percent-encoded as UTF-8, so it cannot end its own field or line, add another, or reorder what a viewer shows; percent-decoding a value gives the text back. A policy id in a list has its spaces encoded too, and a rename is `<old> -> <new>`, with `>` encoded inside the names.
+
 Signing records carry two `details` fields:
 
 - `actor=owner` or `actor=api_key` — distinguishing what a human did from what an autonomous agent did under a minted token. The token itself is never recorded.
 - `outcome=allowed`, or `outcome=denied, policy=<id>, reason=<text>` — the policy verdict. A denial is recorded under the **same** operation name as a success, so a refused attempt is a record rather than an absence, and an agent repeatedly hitting its cap is visible in the trail.
 
-Only a policy denial is recorded as `outcome=denied`. Any other failure — a network error, a malformed request, a missing prover — is the operation breaking rather than a policy deciding, and is not an audit event. `reason` is text an executable policy produced, so implementations SHOULD bound its length.
+Only a policy denial is recorded as `outcome=denied`. Any other failure — a network error, a malformed request, a missing prover — is the operation breaking rather than a policy deciding, and is not an audit event. `reason` is text an executable policy produced, so implementations SHOULD bound its length and MUST encode it as above.
 
 All fields except `timestamp` and `operation` are optional. `wallet_id` is present for every **wallet-scoped** operation and is always the wallet's id, never its (renameable) name; it is absent for **vault-scoped** operations — policy registration and deletion — which belong to no single wallet. Omitting it, rather than recording a placeholder, keeps a per-wallet query over the log from picking up records that are not about a wallet.
 
