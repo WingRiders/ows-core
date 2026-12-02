@@ -5,6 +5,7 @@ pub mod curve;
 pub mod eip712;
 pub mod hd;
 pub mod key_cache;
+pub mod key_only;
 pub mod mnemonic;
 pub mod process_hardening;
 pub mod rlp;

@@ -85,6 +85,20 @@ enum WalletCommands {
         /// Display the generated mnemonic (DANGEROUS — only for backup)
         #[arg(long)]
         show_mnemonic: bool,
+        /// Create a key-only wallet instead: one fresh key on this curve (jubjub), with no
+        /// mnemonic and no accounts. Its key is never exported
+        #[arg(
+            long,
+            value_name = "CURVE",
+            requires = "bind",
+            conflicts_with_all = ["words", "show_mnemonic"]
+        )]
+        key: Option<ows_core::KeyCurve>,
+        /// With --key, which needs it: bind the key to what it is made for, <chain>:<network>:<address> (CAIP-10),
+        /// e.g. midnight:stagenet:<account>. Stored as given; the chain's signer refuses anything
+        /// else
+        #[arg(long, value_name = "CHAIN:NETWORK:ADDRESS", requires = "key")]
+        bind: Option<String>,
     },
     /// Import an existing wallet from a mnemonic or private key
     Import {
@@ -405,7 +419,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 name,
                 words,
                 show_mnemonic,
-            } => commands::wallet::create(&name, words, show_mnemonic),
+                key,
+                bind,
+            } => match key.zip(bind) {
+                Some((curve, bind)) => commands::wallet::create_key_only(&name, curve, &bind),
+                None => commands::wallet::create(&name, words, show_mnemonic),
+            },
             WalletCommands::Import {
                 name,
                 mnemonic,
@@ -517,5 +536,25 @@ fn run(cli: Cli) -> Result<(), CliError> {
         },
         Commands::Update { force } => commands::update::run(force),
         Commands::Uninstall { purge } => commands::uninstall::run(purge),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key bound to nothing signs nothing and cannot be bound later, so the command asks for both.
+    #[test]
+    fn a_key_only_wallet_is_created_with_its_key_and_its_binding_or_not_at_all() {
+        let create = |args: &[&str]| {
+            let command = ["ows", "wallet", "create", "--name", "k"];
+            Cli::try_parse_from(command.iter().chain(args)).map(|_| ())
+        };
+        let bind = "midnight:stagenet:1111";
+        assert!(create(&["--key", "jubjub", "--bind", bind]).is_ok());
+        assert!(create(&[]).is_ok());
+        let unbound = create(&["--key", "jubjub"]).unwrap_err().to_string();
+        assert!(unbound.contains("--bind"), "{unbound}");
+        assert!(create(&["--bind", bind]).is_err());
     }
 }

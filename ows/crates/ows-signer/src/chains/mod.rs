@@ -5,6 +5,7 @@ pub mod evm;
 pub mod filecoin;
 pub mod midnight;
 pub mod midnight_jubjub;
+mod midnight_typed_data;
 pub mod nano;
 pub mod near;
 pub mod solana;
@@ -69,7 +70,28 @@ pub fn signer_for_chain_type(chain_type: ChainType) -> Result<Box<dyn ChainSigne
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ows_core::{KeyType, ALL_CHAIN_TYPES};
+    use ows_core::{KeyCurve, KeyOnlyKey, KeyType, ALL_CHAIN_TYPES};
+
+    /// Midnight alone signs with a key-only wallet, so every other chain takes no binding.
+    #[test]
+    fn every_chain_that_signs_nothing_with_a_key_only_wallet_takes_no_binding() {
+        for chain_type in ALL_CHAIN_TYPES {
+            let chain = default_chain_for_type(chain_type);
+            let key = KeyType::KeyOnly(KeyOnlyKey {
+                curve: KeyCurve::Jubjub,
+                public_key: "ab".repeat(64),
+                bind: Some(format!("{}:{}", chain.chain_id, "11".repeat(32))),
+            });
+            let checked = signer_for_chain(&chain)
+                .unwrap()
+                .check_binding(&chain, &key);
+            assert_eq!(
+                checked.is_ok(),
+                chain_type == ChainType::Midnight,
+                "{chain_type}"
+            );
+        }
+    }
 
     /// Only a signer that implements a typed-data form signs typed data; every other one keeps the
     /// trait's refusal, before and after a key is released.

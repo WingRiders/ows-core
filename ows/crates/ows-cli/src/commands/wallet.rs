@@ -37,6 +37,23 @@ pub fn create(name: &str, words: u32, show_mnemonic: bool) -> Result<(), CliErro
     Ok(())
 }
 
+/// `ows wallet create --key <curve> --bind <chain>:<network>:<address>`: a key-only wallet,
+/// printed as its name, its key's curve, its binding and its key's fingerprint, labels padded to 13
+/// columns.
+pub fn create_key_only(name: &str, curve: ows_core::KeyCurve, bind: &str) -> Result<(), CliError> {
+    let info = ows_lib::create_key_only_wallet(name, curve, bind, None, None)?;
+    audit::log_key_only_wallet_created(&info);
+
+    let key = info.key.as_ref().expect("a key-only wallet lists its key");
+    println!("{:<13}{}", "wallet", info.name);
+    println!("{:<13}{}", "key", key.curve);
+    if let Some(bind) = &key.bind {
+        println!("{:<13}{}", "bind", bind);
+    }
+    println!("{:<13}{}", "fingerprint", key.fingerprint);
+    Ok(())
+}
+
 pub fn import(
     name: &str,
     use_mnemonic: bool,
@@ -185,6 +202,13 @@ pub fn list() -> Result<(), CliError> {
                 .map(|c| format!(" ({})", c.name))
                 .unwrap_or_default();
             println!("  {}{} → {}", acct.chain_id, label, acct.address);
+        }
+        if let Some(key) = &w.key {
+            println!("  {} key → {}", key.curve, key.public_key);
+            println!("  Fingerprint: {}", key.fingerprint);
+            if let Some(bind) = &key.bind {
+                println!("  Bind: {bind}");
+            }
         }
         println!("Created: {}", w.created_at);
         println!();

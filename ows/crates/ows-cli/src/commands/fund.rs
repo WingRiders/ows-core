@@ -34,6 +34,17 @@ fn find_account_for_chain<'a>(
         })
 }
 
+/// A key-only wallet holds one key and no accounts: there is nothing to fund or read.
+fn refuse_key_only(wallet: &ows_lib::WalletInfo) -> Result<(), CliError> {
+    match &wallet.key {
+        Some(key) => Err(CliError::InvalidArgs(format!(
+            "wallet '{}' holds a single {} key and no accounts: there is nothing to fund or read",
+            wallet.name, key.curve
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The BIP-44 account a Midnight mnemonic account was derived at, read from its stored path, so the
 /// keys unsealed for it match the stored address.
 fn account_index(account: &AccountInfo) -> Result<u32, CliError> {
@@ -119,6 +130,7 @@ fn midnight_credential(
 /// Anyone can send crypto from any chain — it auto-converts to the target token.
 pub fn run(wallet_name: &str, chain: Option<&str>, token: Option<&str>) -> Result<(), CliError> {
     let wallet = ows_lib::get_wallet(wallet_name, None)?;
+    refuse_key_only(&wallet)?;
     let chain_name = chain.unwrap_or("base");
 
     let account = find_account_for_chain(&wallet.accounts, chain_name)?;
@@ -178,6 +190,7 @@ pub fn run(wallet_name: &str, chain: Option<&str>, token: Option<&str>) -> Resul
 /// Check token balances via MoonPay.
 pub fn balance(wallet_name: &str, chain: Option<&str>) -> Result<(), CliError> {
     let wallet = ows_lib::get_wallet(wallet_name, None)?;
+    refuse_key_only(&wallet)?;
     let chain_name = chain.unwrap_or("base");
 
     // Midnight balances come from the Midnight indexer, not MoonPay.

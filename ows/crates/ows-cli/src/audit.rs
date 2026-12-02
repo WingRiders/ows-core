@@ -226,6 +226,39 @@ pub fn log_wallet_created(info: &ows_lib::WalletInfo) {
     log_wallet_event(&info.id, "create_wallet", None, None, Some(details));
 }
 
+/// Convenience: log a key-only wallet's creation, naming its key and binding instead of accounts it
+/// has none of. A bound key's record carries the chain of its binding.
+pub fn log_key_only_wallet_created(info: &ows_lib::WalletInfo) {
+    let Some(key) = &info.key else {
+        return;
+    };
+    let chain = key
+        .bind
+        .as_deref()
+        .and_then(|bind| bind.rsplit_once(':'))
+        .map(|(chain, _)| chain);
+    log_wallet_event(
+        &info.id,
+        "create_wallet",
+        chain,
+        None,
+        Some(key_only_created_details(&info.name, key)),
+    );
+}
+
+fn key_only_created_details(name: &str, key: &ows_lib::KeyOnlyInfo) -> String {
+    let mut details = format!(
+        "kind=key_only, curve={}, name={}, public_key={}",
+        key.curve,
+        encoded(name),
+        encoded(&key.public_key)
+    );
+    if let Some(bind) = &key.bind {
+        details.push_str(&format!(", bind={}", encoded(bind)));
+    }
+    details
+}
+
 /// Convenience: log a wallet import event with all accounts.
 pub fn log_wallet_imported(info: &ows_lib::WalletInfo) {
     let details = info
@@ -594,6 +627,35 @@ mod tests {
         assert!(described.len() < MAX_REASON * 2);
     }
 
+    /// A key-only wallet has no accounts to name, so its record names the key, and the binding when
+    /// there is one.
+    #[test]
+    fn a_key_only_wallet_record_names_its_key() {
+        let mut key = ows_lib::KeyOnlyInfo {
+            curve: ows_core::KeyCurve::Jubjub,
+            public_key: "ab".repeat(64),
+            fingerprint: "abab abab … abab abab".into(),
+            bind: None,
+        };
+        assert_eq!(
+            key_only_created_details("treasury-agent", &key),
+            format!(
+                "kind=key_only, curve=jubjub, name=treasury-agent, public_key={}",
+                "ab".repeat(64)
+            )
+        );
+        key.bind = Some(format!("midnight:stagenet:{}", "11".repeat(32)));
+        assert_eq!(
+            key_only_created_details("treasury-agent", &key),
+            format!(
+                "kind=key_only, curve=jubjub, name=treasury-agent, public_key={}, \
+                 bind=midnight:stagenet:{}",
+                "ab".repeat(64),
+                "11".repeat(32)
+            )
+        );
+    }
+
     /// The details split the way a reader splits them: into fields at `, `, then at the first `=`.
     fn fields(details: &str) -> Vec<(&str, &str)> {
         details
@@ -621,6 +683,16 @@ mod tests {
             ]
         );
 
+        let key = ows_lib::KeyOnlyInfo {
+            curve: ows_core::KeyCurve::Jubjub,
+            public_key: "ab".repeat(64),
+            fingerprint: String::new(),
+            bind: None,
+        };
+        assert_eq!(
+            fields(&key_only_created_details(forged, &key))[2],
+            ("name", encoded)
+        );
         assert_eq!(
             renamed_details("a -> b", "c, d=e"),
             "a -%3E b -> c%2C d%3De"

@@ -1,4 +1,6 @@
 pub mod error;
+#[cfg(test)]
+mod key_only_tests;
 pub mod key_ops;
 pub mod key_store;
 pub mod migrate;

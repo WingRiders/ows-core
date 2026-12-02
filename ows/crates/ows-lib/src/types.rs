@@ -1,4 +1,4 @@
-use ows_core::ChainType;
+use ows_core::{ChainType, KeyCurve};
 use ows_signer::{SignOutput, TypedDataSignature};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,24 @@ pub struct WalletInfo {
     pub name: String,
     pub accounts: Vec<AccountInfo>,
     pub created_at: String,
+    /// The one key of a key-only wallet, which has no accounts; `None` for a wallet derived from a
+    /// mnemonic or imported keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyOnlyInfo>,
+}
+
+/// A key-only wallet's key as anyone listing wallets reads it, without a credential, as they read
+/// a wallet's addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyOnlyInfo {
+    pub curve: KeyCurve,
+    /// The public key in its curve's wire form, as lowercase hex (JubJub: `x ‖ y`, 128 digits).
+    pub public_key: String,
+    /// The key's short fingerprint (JubJub: `3f9a 07c2 … e41b c21e`).
+    pub fingerprint: String,
+    /// The `<chain>:<network>:<address>` the key was made for, as given when it was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
 }
 
 /// Result from a signing operation.

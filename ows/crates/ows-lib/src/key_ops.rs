@@ -373,6 +373,8 @@ pub fn enforce_policies_and_decrypt_key(
     index: Option<u32>,
     vault_path: Option<&Path>,
 ) -> Result<(SecretBytes, ApiKeyFile), OwsLibError> {
+    // A key-only wallet has no key derived per chain to release, so no policy is asked.
+    crate::ops::refuse_key_only(&wallet)?;
     enforce_policies(
         &key_file,
         &wallet.id,

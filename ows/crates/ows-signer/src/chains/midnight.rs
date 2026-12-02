@@ -1486,6 +1486,16 @@ impl ChainSigner for MidnightSigner {
         blob.extend_from_slice(dust);
         Ok(SecretBytes::new(blob))
     }
+
+    /// The binding names an account contract on `chain`, the one rule every typed-data request is
+    /// held to: see [`super::midnight_typed_data`].
+    fn check_binding(
+        &self,
+        chain: &ows_core::Chain,
+        key: &ows_core::KeyType,
+    ) -> Result<(), SignerError> {
+        super::midnight_typed_data::check_binding(chain.chain_id, key)
+    }
 }
 
 #[cfg(test)]

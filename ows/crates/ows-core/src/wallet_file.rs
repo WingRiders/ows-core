@@ -53,6 +53,94 @@ pub enum KeyType {
     /// Derives one account per [`crate::chain::universal_wallet_chains`] row whose signer supports
     /// private-key import; mnemonic-only chains (Midnight) get no account.
     PrivateKey,
+    /// One key on a named curve, drawn in the vault: no mnemonic, nothing derived, no accounts.
+    /// The ciphertext holds the key's secret in the form its curve's signer reads.
+    KeyOnly(KeyOnlyKey),
+}
+
+/// The one key of a [`KeyType::KeyOnly`] wallet, as its record describes it: everything about the
+/// key that is readable without its secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyOnlyKey {
+    pub curve: KeyCurve,
+    /// The public key in its curve's wire form, as lowercase hex.
+    pub public_key: String,
+    /// What the key was made for, as `<chain>:<network>:<address>` (CAIP-10 style), kept as
+    /// given: OWS stores it as opaque text, and the chain's signer reads it and refuses to sign for
+    /// anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+impl KeyOnlyKey {
+    /// Check that `bind` has the form a binding takes, `<chain>:<network>:<address>` (CAIP-10):
+    /// a CAIP-2 chain in a namespace OWS knows, then an account address of 1 to 128 characters
+    /// from `[-.%a-zA-Z0-9]`. What the address means is left to the chain's signer.
+    pub fn check_bind(bind: &str) -> Result<(), String> {
+        let malformed = |why: String| {
+            format!("'{bind}' is not a binding <chain>:<network>:<address> (CAIP-10): {why}")
+        };
+        let (chain, address) = bind
+            .rsplit_once(':')
+            .ok_or_else(|| malformed("no address".into()))?;
+        let chain: crate::ChainId = chain.parse().map_err(|e| malformed(format!("{e}")))?;
+        if ChainType::from_namespace(&chain.namespace).is_none() {
+            return Err(malformed(format!(
+                "OWS knows no chain namespace '{}'",
+                chain.namespace
+            )));
+        }
+        let address_ok = (1..=128).contains(&address.len())
+            && address
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '%'));
+        if !address_ok {
+            return Err(malformed(format!("'{address}' is not a CAIP-10 address")));
+        }
+        Ok(())
+    }
+
+    /// The CAIP-2 chain of [`KeyOnlyKey::bind`], `<chain>:<network>`, and its address.
+    pub fn bound_to(&self) -> Option<(&str, &str)> {
+        self.bind.as_deref()?.rsplit_once(':')
+    }
+}
+
+/// A curve a key-only wallet can hold a key on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyCurve {
+    /// The JubJub curve embedded in BLS12-381's scalar field, Midnight's in-circuit curve: a
+    /// scalar below r_J, stored as 64 hex digits, little-endian; public key `x ‖ y`, each a
+    /// 32-byte little-endian field element.
+    Jubjub,
+}
+
+impl KeyCurve {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyCurve::Jubjub => "jubjub",
+        }
+    }
+}
+
+impl std::fmt::Display for KeyCurve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KeyCurve {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "jubjub" => Ok(KeyCurve::Jubjub),
+            other => Err(format!(
+                "unknown key curve '{other}': a key-only wallet holds a jubjub key"
+            )),
+        }
+    }
 }
 
 impl EncryptedWallet {
@@ -123,6 +211,66 @@ mod tests {
         assert_eq!(json, "\"mnemonic\"");
         let json = serde_json::to_string(&KeyType::PrivateKey).unwrap();
         assert_eq!(json, "\"private_key\"");
+        let key_only = KeyType::KeyOnly(KeyOnlyKey {
+            curve: KeyCurve::Jubjub,
+            public_key: "ab".repeat(64),
+            bind: None,
+        });
+        let json = serde_json::to_value(&key_only).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"key_only": {"curve": "jubjub", "public_key": "ab".repeat(64)}})
+        );
+        assert_eq!(serde_json::from_value::<KeyType>(json).unwrap(), key_only);
+    }
+
+    #[test]
+    fn a_bound_key_keeps_its_binding_as_given() {
+        let bind = format!("midnight:stagenet:{}", "AB".repeat(32));
+        let key = KeyOnlyKey {
+            curve: KeyCurve::Jubjub,
+            public_key: "ab".repeat(64),
+            bind: Some(bind.clone()),
+        };
+        let json = serde_json::to_value(KeyType::KeyOnly(key.clone())).unwrap();
+        assert_eq!(json["key_only"]["bind"], bind.as_str());
+        assert_eq!(
+            key.bound_to(),
+            Some(("midnight:stagenet", "AB".repeat(32).as_str()))
+        );
+    }
+
+    #[test]
+    fn a_binding_is_a_known_chain_and_a_caip10_address() {
+        for good in [
+            format!("midnight:stagenet:{}", "11".repeat(32)),
+            "eip155:1:0xab16a96D359eC26a11e2C2b3d8f8B8942d5Bfcdb".to_string(),
+            "midnight:my-feature_2:abc.def%20".to_string(),
+        ] {
+            KeyOnlyKey::check_bind(&good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "",
+            "midnight",
+            "midnight:stagenet",
+            "midnight:stagenet:",
+            "midnight::abc",
+            "Midnight:stagenet:abc",
+            "nochain:stagenet:abc",
+            "midnight:stagenet:a b",
+            "midnight:stagenet:a/b",
+        ] {
+            assert!(KeyOnlyKey::check_bind(bad).is_err(), "{bad}");
+        }
+        assert!(KeyOnlyKey::check_bind(&format!("midnight:stagenet:{}", "a".repeat(129))).is_err());
+    }
+
+    #[test]
+    fn a_key_curve_reads_and_prints_by_name() {
+        assert_eq!("jubjub".parse::<KeyCurve>().unwrap(), KeyCurve::Jubjub);
+        assert_eq!(KeyCurve::Jubjub.to_string(), "jubjub");
+        assert!("JubJub".parse::<KeyCurve>().is_err());
+        assert!("secp256k1".parse::<KeyCurve>().is_err());
     }
 
     #[test]

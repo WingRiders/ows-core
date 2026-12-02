@@ -192,6 +192,20 @@ pub trait ChainSigner: Send + Sync {
         Err(typed_data_unsupported())
     }
 
+    /// Check a key-only wallet's binding, by the rule this chain's signer holds the key to when it
+    /// signs: `chain` is the chain the binding names, `key` the kind of key that carries it. A
+    /// wallet this returns an error for is not created, since nothing would ever sign with its key.
+    ///
+    /// The default refuses: a chain takes a binding only when its signer signs something with a
+    /// key-only wallet.
+    fn check_binding(&self, chain: &Chain, key: &KeyType) -> Result<(), SignerError> {
+        let _ = key;
+        Err(SignerError::UnsupportedChain(format!(
+            "{} signs nothing with a key-only wallet, so no key can be bound to it",
+            chain.chain_id
+        )))
+    }
+
     /// Whether [`ChainSigner::make_transaction_context`] needs an RPC URL to do its work.
     /// True for chains that resolve state the transaction only references (Cardano's input
     /// UTxOs); callers resolve the chain's configured endpoint before the policy pass when

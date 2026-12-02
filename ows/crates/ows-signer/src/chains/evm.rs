@@ -324,9 +324,10 @@ impl ChainSigner for EvmSigner {
     fn typed_data_context(
         &self,
         _chain: &Chain,
-        _key: &KeyType,
+        key: &KeyType,
         typed_data_json: &str,
     ) -> Result<TypedDataContext, SignerError> {
+        refuse_key_only(key)?;
         let parsed = crate::eip712::parse_typed_data(typed_data_json)?;
         let domain_str = |name: &str| {
             parsed
@@ -348,10 +349,11 @@ impl ChainSigner for EvmSigner {
 
     fn sign_typed_data(
         &self,
-        _key: &KeyType,
+        key: &KeyType,
         private_key: &[u8],
         typed_data_json: &str,
     ) -> Result<TypedDataSignature, SignerError> {
+        refuse_key_only(key)?;
         Ok(TypedDataSignature::of(EvmSigner::sign_typed_data(
             self,
             private_key,
@@ -361,6 +363,17 @@ impl ChainSigner for EvmSigner {
 
     fn default_derivation_path(&self, index: u32) -> String {
         format!("m/44'/60'/0'/0/{}", index)
+    }
+}
+
+/// EIP-712 is signed with a wallet's secp256k1 key; a key-only wallet holds no such key.
+fn refuse_key_only(key: &KeyType) -> Result<(), SignerError> {
+    match key {
+        KeyType::KeyOnly(key) => Err(SignerError::InvalidPrivateKey(format!(
+            "a key-only {} wallet signs no EIP-712 typed data",
+            key.curve
+        ))),
+        KeyType::Mnemonic | KeyType::PrivateKey => Ok(()),
     }
 }
 
@@ -422,6 +435,31 @@ mod tests {
         let direct = EvmSigner.sign_typed_data(&key, MAIL).unwrap();
         assert_eq!(signed.output.signature, direct.signature);
         assert_eq!(signed.output.recovery_id, direct.recovery_id);
+    }
+
+    #[test]
+    fn a_key_only_wallet_signs_no_eip712() {
+        let signer: &dyn ChainSigner = &EvmSigner;
+        let chain = ows_core::parse_chain("base").unwrap();
+        let key_only = KeyType::KeyOnly(ows_core::KeyOnlyKey {
+            curve: ows_core::KeyCurve::Jubjub,
+            public_key: "ab".repeat(64),
+            bind: None,
+        });
+        let refusals = [
+            signer
+                .typed_data_context(&chain, &key_only, MAIL)
+                .unwrap_err(),
+            signer
+                .sign_typed_data(&key_only, &[1; 32], MAIL)
+                .unwrap_err(),
+        ];
+        for refusal in refusals {
+            assert!(
+                refusal.to_string().contains("signs no EIP-712"),
+                "{refusal}"
+            );
+        }
     }
 
     #[test]
