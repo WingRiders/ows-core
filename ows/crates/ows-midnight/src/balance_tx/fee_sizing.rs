@@ -2,9 +2,10 @@
 //! iterative sizing of the DUST fee section that balances a proven Standard transaction.
 
 use super::*;
+use midnight_ledger::dust::DustOutput;
 use midnight_ledger::structure::STARS_PER_NIGHT;
 use rand::rngs::StdRng;
-use rand::SeedableRng as _;
+use rand::{Rng as _, SeedableRng as _};
 use transient_crypto::commitment::PureGeneratorPedersen;
 
 /// Generationless DUST fee capacity from the selected UTXOs' *unregistered* NIGHT — how much fee the
@@ -158,16 +159,6 @@ const FEE_MIN_ABSOLUTE_MARGIN: u128 = 100_000;
 /// never truncates to nothing. See [`FEE_MIN_ABSOLUTE_MARGIN`].
 fn with_drift_margin(margined_fee: u128, base_fee: u128) -> u128 {
     margined_fee.max(base_fee.saturating_add(FEE_MIN_ABSOLUTE_MARGIN))
-}
-
-/// Sum the fee value carried by a set of dust spends.
-fn sum_dust_v_fee<P: ProofKind<InMemoryDB>>(
-    spends: impl IntoIterator<Item = impl std::borrow::Borrow<DustSpend<P, InMemoryDB>>>,
-) -> u128 {
-    spends
-        .into_iter()
-        .map(|s| s.borrow().v_fee)
-        .fold(0u128, |a, v| a.saturating_add(v))
 }
 
 /// Sync a spendable [`DustLocalState`] for the wallet's dust key, verifying the disk snapshot against
@@ -445,8 +436,10 @@ macro_rules! fee_checked {
 fee_checked!(PedersenRandomness);
 fee_checked!(PureGeneratorPedersen);
 
-/// The fee a first DUST section is sized against: the margined fee of the transaction with a
-/// zero-allowance registration in place, which the sizing loops then grow until the section covers it.
+/// The fee a first registration is sized against: the margined fee of the transaction with a
+/// zero-allowance one in place, which [`size_registration_fee`] then grows until it covers the fee. A
+/// registration differs from that placeholder only in its allowance and its signature, so accepting it
+/// on the bare fee costs it little of its margin.
 fn initial_fee_target(
     ctx: &DustFeeContext,
     params: &LedgerParameters,
@@ -569,101 +562,243 @@ pub(super) fn size_registration_fee(
 pub(super) fn size_spend_fee(
     ctx: &DustFeeContext,
 ) -> Result<(DustFeePlan, Timestamp), std::io::Error> {
-    const MAX_FEE_ITERS: usize = 8;
     let dust_state = sync_spendable_dust_state(ctx.indexer_url, ctx.crypto_provider, ctx.scope)?;
     // The sync just moved the chain on; re-price against where it actually is now — see
     // [`reprice_after_sync`]. The loop is self-correcting from here: a fee target the fresher params
     // outgrow simply fails the coverage check below and is raised on the next attempt.
     let (params, dust_ctime) =
         reprice_after_sync(ctx.indexer_url, Some(ctx.dust_ctime), &dust_state)?;
-    let intent_ttl = chain_aligned_intent_ttl(dust_ctime);
-    let mut fee_target = initial_fee_target(ctx, &params, dust_ctime, intent_ttl)?;
-    // The last time the gate refused a candidate for its size, not its fee — what to report when no
-    // candidate gets through, since "the fee is not covered" would send the caller after more DUST —
-    // and the spends the next section must hold: a spend's proof adds more to what the mempool allows
-    // the transaction than checking it costs.
-    let mut wall: Option<FeeGate> = None;
-    let mut min_spends = 1;
+    let plan = size_spend_from(ctx, &dust_state, &params, dust_ctime)?;
+    let intent_ttl = plan.intent_ttl;
+    Ok((
+        DustFeePlan::Spend {
+            plan,
+            dust_state: Box::new(dust_state),
+            ledger_params: Box::new(params),
+        },
+        intent_ttl,
+    ))
+}
 
-    for attempt in 0..MAX_FEE_ITERS {
-        let plan = DustSpendPlan {
-            fee_dust: fee_target,
+/// [`size_spend_fee`] once the DUST state is synced and the tip re-read: no network.
+pub(super) fn size_spend_from(
+    ctx: &DustFeeContext,
+    dust_state: &DustLocalState<InMemoryDB>,
+    params: &LedgerParameters,
+    dust_ctime: Timestamp,
+) -> Result<DustSpendPlan, std::io::Error> {
+    let intent_ttl = chain_aligned_intent_ttl(dust_ctime);
+    converge_dust_spend(
+        ctx.crypto_provider,
+        dust_state,
+        params,
+        &ctx.stx.network_id,
+        "this transaction",
+        |fee_dust, min_spends| DustSpendPlan {
+            fee_dust,
             min_spends,
             dust_ctime,
             intent_ttl,
             seg_id: ctx.seg_id,
             binding_commitment: ctx.intent_in.binding_commitment,
-        };
-        let dust_actions = ctx
-            .crypto_provider
-            .mock_dust_spends(&dust_state, &plan, &ctx.stx.network_id)
-            .map_err(|e| match &wall {
-                Some(refused) => err(format!(
-                    "cannot pay for this transaction: {refused}; another DUST spend would lift \
-                     it, but {e}"
-                )),
-                None => err(e.to_string()),
-            })?;
-        let tx_check = wrap_proven_standard(
-            ctx.stx,
-            ctx.seg_id,
-            assemble_proven_intent(
-                ctx.offer,
-                ctx.fallible_offer,
-                ctx.intent_in,
-                Some(dust_actions.clone()),
-                intent_ttl,
-            ),
-        );
-        match fee_gate(&tx_check, &params)? {
-            FeeGate::Covered => {
-                return Ok((
-                    DustFeePlan::Spend {
-                        plan,
-                        dust_state: Box::new(dust_state),
-                        ledger_params: Box::new(params),
-                    },
+        },
+        |section| {
+            let Transaction::Standard(stx) = wrap_proven_standard(
+                ctx.stx,
+                ctx.seg_id,
+                assemble_proven_intent(
+                    ctx.offer,
+                    ctx.fallible_offer,
+                    ctx.intent_in,
+                    section,
                     intent_ttl,
-                ))
-            }
-            // A higher fee target does not grow the section when one note covers it, so ask for
-            // another spend outright.
-            refused @ FeeGate::TooCostlyForItsSize { .. } => {
-                wall = Some(refused);
-                min_spends = dust_actions.spends.len() + 1;
-            }
-            FeeGate::Uncovered => wall = None,
-        }
+                ),
+            ) else {
+                return Err(err("expected a Standard transaction"));
+            };
+            let signed = with_placeholder_signatures(&stx);
+            Ok(Transaction::Standard(signed).seal(StdRng::from_entropy()))
+        },
+    )
+}
 
-        // Re-estimate against the section we just built — margined, and via `fees_with_margin`'s
-        // `enforce_time_to_dismiss: false`, so a tx still over the time-to-dismiss bound is priced
-        // here instead of erroring out; the next section carries the extra spend that lifts it.
-        let actual_fee = with_drift_margin(
-            tx_check
-                .fees_with_margin(&params, FEE_BLOCKS_MARGIN)
-                .map_err(|e| err(format!("DUST fee re-estimate failed: {e:?}")))?,
-            tx_check
-                .fees(&params, false)
-                .map_err(|e| err(format!("DUST fee re-estimate failed: {e:?}")))?,
-        );
-        let dust_paid = sum_dust_v_fee(dust_actions.spends.iter_deref());
-        fee_target = actual_fee
-            .max(fee_target.saturating_add(1))
-            .max(dust_paid.saturating_add(1));
-        if attempt + 1 == MAX_FEE_ITERS {
-            if let Some(refused) = wall {
-                return Err(err(format!(
-                    "cannot pay for this transaction: {refused}, and {MAX_FEE_ITERS} DUST \
-                     sections did not lift it"
-                )));
+/// How many rounds [`converge_dust_spend`] runs for a wallet of `notes` DUST notes: each one that does
+/// not settle spends another note, a few more settle the last bytes, and the cap ends it for a wallet of
+/// very many notes.
+pub(super) fn spend_rounds(notes: usize) -> usize {
+    (notes + 8).min(64)
+}
+
+/// Find the DUST spend that pays for the transaction it is part of. Each round builds a section, prices
+/// the transaction with it in (`charged`, signed and sealed as the node will see it) and raises the
+/// target: first to the bare fee, then to the **margined** one. Only a section that pays the margined fee
+/// is done: the section itself makes the transaction dearer, so one that covers the fee can have nothing
+/// left for the price to move.
+///
+/// The margin guards against the price rising, it is not part of the fee. When the margined fee is out
+/// of reach, the first section that covered the fee pays with the whole value of the notes it spends, up
+/// to the margined fee, with a warning. Climbing by the bare fee first finds one whenever the wallet can
+/// pay at all.
+fn converge_dust_spend(
+    crypto_provider: &MidnightCryptoProvider,
+    dust_state: &DustLocalState<InMemoryDB>,
+    params: &LedgerParameters,
+    network_id: &str,
+    what: &str,
+    plan_for: impl Fn(u128, usize) -> DustSpendPlan,
+    charged: impl Fn(
+        Option<DustActions<MnSig, ProofMarker, InMemoryDB>>,
+    ) -> Result<MergedTx, std::io::Error>,
+) -> Result<DustSpendPlan, std::io::Error> {
+    // `enforce_time_to_dismiss: false`, so a transaction over the time-to-dismiss bound is priced here
+    // instead of erroring out; the next section carries the extra spend that lifts it.
+    let price = |tx: &MergedTx| -> Result<(u128, u128), std::io::Error> {
+        let failed = |e| err(format!("DUST fee estimate for {what} failed: {e:?}"));
+        let fee = tx.fees(params, false).map_err(failed)?;
+        let margined = tx
+            .fees_with_margin(params, FEE_BLOCKS_MARGIN)
+            .map_err(failed)?;
+        Ok((fee, with_drift_margin(margined, fee)))
+    };
+    let candidate = |plan: &DustSpendPlan| -> Result<_, std::io::Error> {
+        let section = crypto_provider
+            .mock_dust_spends(dust_state, plan, network_id)
+            .map_err(|e| err(e.to_string()))?;
+        let spends = section.spends.len();
+        let tx = charged(Some(section))?;
+        let (fee, margined) = price(&tx)?;
+        Ok((spends, fee, margined, fee_gate(&tx, params)?))
+    };
+
+    // What others already pay towards the fee (a sponsor's DUST) is not the wallet's to pay. They may
+    // cover all of it, and a section still has to spend something.
+    let unpaid = charged(None)?;
+    let others = dust_in(&unpaid)?;
+    let owed = |fee: u128| fee.saturating_sub(others).max(1);
+
+    let rounds = spend_rounds(dust_state.utxos().count());
+    let mut fee_target = owed(price(&unpaid)?.0);
+    let mut min_spends = 1;
+    // The first section that covered the fee, its spends and its margined fee.
+    let mut covered: Option<(DustSpendPlan, usize, u128)> = None;
+    // The last gate's verdict when it refused a candidate for its size, not its fee — what to report when
+    // none gets through, since "the fee is not covered" would send the caller after more DUST — and why
+    // the climb ended.
+    let mut wall: Option<FeeGate> = None;
+    let mut stopped = err(format!(
+        "no DUST section paid for {what} in {rounds} rounds"
+    ));
+
+    for _ in 0..rounds {
+        let plan = plan_for(fee_target, min_spends);
+        let (spends, fee, margined, gate) = match candidate(&plan) {
+            Ok(priced) => priced,
+            Err(e) => {
+                stopped = e;
+                break;
             }
-            return Err(err(format!(
-                "failed to cover the DUST fee after {MAX_FEE_ITERS} attempts \
-                 (target={fee_target}, paid={dust_paid}, fee={actual_fee})"
-            )));
+        };
+        wall = matches!(gate, FeeGate::TooCostlyForItsSize { .. }).then_some(gate);
+        match gate {
+            FeeGate::Covered if plan.fee_dust >= owed(margined) => return Ok(plan),
+            FeeGate::Covered => {
+                covered.get_or_insert((plan, spends, margined));
+            }
+            // A spend's proof adds more to what the mempool allows the transaction than checking it
+            // costs, and a higher target does not grow the section when one note covers it.
+            FeeGate::TooCostlyForItsSize { .. } => min_spends = spends + 1,
+            FeeGate::Uncovered => {}
         }
+        fee_target = owed(if covered.is_some() { margined } else { fee });
     }
-    Err(err("failed to cover the DUST fee"))
+
+    if let Some((plan, spends, margined)) = covered {
+        // Those notes may hold more than the fee, and spending them whole costs nothing but a byte or two
+        // of the payment's own encoding, so the section is priced again.
+        let held = note_values(dust_state, plan.dust_ctime)
+            .take(spends)
+            .sum::<u128>();
+        let whole = plan_for(held.min(owed(margined)), plan.min_spends);
+        let plan = match candidate(&whole) {
+            Ok((_, _, _, FeeGate::Covered)) => whole,
+            _ => plan,
+        };
+        eprintln!(
+            "[ows-midnight] the wallet's DUST covers the fee of {what} ({} specks paid) but not its \
+             price margin; the node may refuse it if fees rise before it lands",
+            plan.fee_dust
+        );
+        return Ok(plan);
+    }
+    Err(match wall {
+        Some(refused) => err(format!(
+            "cannot pay for {what}: {refused}; another DUST spend would lift it, but {stopped}"
+        )),
+        None => stopped,
+    })
+}
+
+/// What each of the wallet's DUST notes is worth at `at`, in the order the signer spends them.
+fn note_values(
+    dust_state: &DustLocalState<InMemoryDB>,
+    at: Timestamp,
+) -> impl Iterator<Item = u128> + '_ {
+    dust_state.utxos().filter_map(move |note| {
+        let generation = dust_state.generation_info(&note)?;
+        let value = DustOutput::from(note).updated_value(&generation, at, &dust_state.params);
+        (value > 0).then_some(value)
+    })
+}
+
+/// The DUST `tx` pays towards its fee.
+fn dust_in(tx: &MergedTx) -> Result<u128, std::io::Error> {
+    let balance = tx
+        .balance(None)
+        .map_err(|e| err(format!("transaction balance check failed: {e:?}")))?;
+    Ok(balance
+        .get(&(LedgerTokenType::Dust, 0))
+        .map_or(0, |dust| (*dust).max(0) as u128))
+}
+
+/// `stx` with a placeholder wherever the wallet has still to sign. The balancing offers are unsigned
+/// until after the policy seam, and the node charges every signature: its bytes, and for a NIGHT input
+/// the check too. Signatures have a fixed size, but the serialized transaction stores equal values
+/// once, so each placeholder is sampled: copies of one would be priced as a single signature.
+pub(super) fn with_placeholder_signatures(
+    stx: &StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
+) -> StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB> {
+    let placeholder = || {
+        MnSig::Schnorr(StdRng::from_entropy().r#gen::<midnight_base_crypto::schnorr::Signature>())
+    };
+    let sign_offer = |offer: &Sp<UnshieldedOffer<MnSig, InMemoryDB>>| {
+        let mut offer = offer.deref().clone();
+        offer.signatures = (0..offer.inputs.len()).map(|_| placeholder()).collect();
+        Sp::new(offer)
+    };
+    let mut signed = stx.clone();
+    for pair in stx.intents.iter() {
+        let (seg, intent) = pair.deref();
+        let mut intent = intent.deref().clone();
+        intent.guaranteed_unshielded_offer =
+            intent.guaranteed_unshielded_offer.as_ref().map(sign_offer);
+        intent.fallible_unshielded_offer =
+            intent.fallible_unshielded_offer.as_ref().map(sign_offer);
+        if let Some(dust) = &intent.dust_actions {
+            let mut dust = dust.deref().clone();
+            dust.registrations = dust
+                .registrations
+                .iter_deref()
+                .cloned()
+                .map(|mut reg| {
+                    reg.signature.get_or_insert_with(|| Sp::new(placeholder()));
+                    reg
+                })
+                .collect();
+            intent.dust_actions = Some(Sp::new(dust));
+        }
+        signed.intents = signed.intents.insert(*seg.deref(), intent);
+    }
+    signed
 }
 
 // ── Sealed-offer merge: DUST fee sizing against the *merged* transaction ──────────────────────────
@@ -831,102 +966,60 @@ pub(crate) fn size_merge_dust_fee(
     indexer_url: &str,
     scope: &SyncCacheScope,
 ) -> Result<MergeDustFee, std::io::Error> {
-    const MAX_FEE_ITERS: usize = 8;
-
     // Syncing the spendable dust state is expensive; the merge always needs it (spend path), so pull
     // it once up front — then re-price, since the sync moved the chain on (see `reprice_after_sync`).
     // Doing this before the first estimate keeps every number below on the same, fresher tip.
     let dust_state = sync_spendable_dust_state(indexer_url, crypto_provider, scope)?;
     // No fallback to the tip the caller read: that `ctime` would not match the synced state's roots.
     let (ledger_params, dust_ctime) = reprice_after_sync(indexer_url, None, &dust_state)?;
+    let plan = size_merge_dust_from(
+        maker,
+        taker_base,
+        dust_seg,
+        binding_commitment,
+        crypto_provider,
+        &dust_state,
+        &ledger_params,
+        dust_ctime,
+    )?;
+    Ok(MergeDustFee {
+        plan,
+        dust_state: Box::new(dust_state),
+        ledger_params,
+    })
+}
+
+/// [`size_merge_dust_fee`] once the DUST state is synced and the tip re-read: no network.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn size_merge_dust_from(
+    maker: &MergedTx,
+    taker_base: &StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
+    dust_seg: u16,
+    binding_commitment: PedersenRandomness,
+    crypto_provider: &MidnightCryptoProvider,
+    dust_state: &DustLocalState<InMemoryDB>,
+    ledger_params: &LedgerParameters,
+    dust_ctime: Timestamp,
+) -> Result<DustSpendPlan, std::io::Error> {
     let intent_ttl = chain_aligned_intent_ttl(dust_ctime);
+    let taker_base = with_placeholder_signatures(taker_base);
 
-    // First estimate: the merged fee with no DUST section yet.
-    let merged0 = merged_with_taker_dust(maker, taker_base, dust_seg, None, intent_ttl)?;
-    let mut fee_target = with_drift_margin(
-        merged0
-            .fees_with_margin(&ledger_params, FEE_BLOCKS_MARGIN)
-            .map_err(|e| err(format!("merged DUST fee estimate failed: {e:?}")))?,
-        merged0
-            .fees(&ledger_params, false)
-            .map_err(|e| err(format!("merged DUST fee estimate failed: {e:?}")))?,
-    );
-
-    // A merged transaction the gate refuses for its size gets one more DUST spend per round: a spend's
-    // proof adds more to what the mempool allows than checking it costs.
-    let mut spend_wall: Option<FeeGate> = None;
-    let mut min_spends = 1;
-
-    for attempt in 0..MAX_FEE_ITERS {
-        let plan = DustSpendPlan {
-            fee_dust: fee_target,
+    converge_dust_spend(
+        crypto_provider,
+        dust_state,
+        ledger_params,
+        &taker_base.network_id,
+        "the merged transaction",
+        |fee_dust, min_spends| DustSpendPlan {
+            fee_dust,
             min_spends,
             dust_ctime,
             intent_ttl,
             seg_id: dust_seg,
             binding_commitment,
-        };
-        let dust_actions = crypto_provider
-            .mock_dust_spends(&dust_state, &plan, &taker_base.network_id)
-            .map_err(|e| match &spend_wall {
-                Some(refused) => err(format!(
-                    "cannot pay for the merged transaction: {refused}; another DUST spend would \
-                     lift it, but {e}"
-                )),
-                None => err(e.to_string()),
-            })?;
-        let merged = merged_with_taker_dust(
-            maker,
-            taker_base,
-            dust_seg,
-            Some(dust_actions.clone()),
-            intent_ttl,
-        )?;
-        match fee_gate(&merged, &ledger_params)? {
-            FeeGate::Covered => {
-                return Ok(MergeDustFee {
-                    plan,
-                    dust_state: Box::new(dust_state),
-                    ledger_params,
-                })
-            }
-            refused @ FeeGate::TooCostlyForItsSize { .. } => {
-                spend_wall = Some(refused);
-                min_spends = dust_actions.spends.len() + 1;
-            }
-            FeeGate::Uncovered => spend_wall = None,
-        }
-
-        // The DUST section under-covers the fee, or the next one carries another spend: grow the
-        // target — to the *margined* fee of the tx we just measured, so the next round's section
-        // survives the price drift too — and re-size.
-        let fee = merged
-            .fees(&ledger_params, false)
-            .map_err(|e| err(format!("merged DUST fee re-estimate failed: {e:?}")))?;
-        let margin_fee = with_drift_margin(
-            merged
-                .fees_with_margin(&ledger_params, FEE_BLOCKS_MARGIN)
-                .map_err(|e| err(format!("merged DUST fee re-estimate failed: {e:?}")))?,
-            fee,
-        );
-        let dust_paid = sum_dust_v_fee(dust_actions.spends.iter_deref());
-        fee_target = margin_fee
-            .max(fee_target.saturating_add(1))
-            .max(dust_paid.saturating_add(1));
-        if attempt + 1 == MAX_FEE_ITERS {
-            if let Some(refused) = spend_wall {
-                return Err(err(format!(
-                    "cannot pay for the merged transaction: {refused}, and {MAX_FEE_ITERS} DUST \
-                     sections did not lift it"
-                )));
-            }
-            return Err(err(format!(
-                "failed to cover the merged DUST fee after {MAX_FEE_ITERS} attempts \
-                 (target={fee_target}, paid={dust_paid}, fee={fee})"
-            )));
-        }
-    }
-    Err(err("failed to cover the merged DUST fee"))
+        },
+        |section| merged_with_taker_dust(maker, &taker_base, dust_seg, section, intent_ttl),
+    )
 }
 
 /// Splice a mock-proven shielded section into a copy of `base` for DUST fee sizing. The DUST fee
@@ -1052,19 +1145,6 @@ mod tests {
         assert!(cap_allow_fee_payment(5_000, 10_000).is_err());
     }
 
-    /// A dust spend with only `v_fee` set — the rest are placeholders (`sum_dust_v_fee` reads only
-    /// `v_fee`), so we use the `()` proof kind to avoid constructing a real ZK proof.
-    fn dust_spend_v_fee(v_fee: u128) -> DustSpend<(), InMemoryDB> {
-        use midnight_ledger::dust::{DustCommitment, DustNullifier};
-        use transient_crypto::curve::Fr;
-        DustSpend {
-            v_fee,
-            old_nullifier: DustNullifier(Fr::default()),
-            new_commitment: DustCommitment(Fr::default()),
-            proof: (),
-        }
-    }
-
     /// The drift cushion must never truncate to nothing. On a quiet chain the ledger's multiplicative
     /// margin rounds a 1-speck fee back to 1 speck — zero headroom, and the node then rejects the tx
     /// whenever the price ticks up before it lands. The absolute floor is what covers that; on a busy
@@ -1082,18 +1162,6 @@ mod tests {
         let base = 100_000_000;
         let margined = base * 5;
         assert_eq!(with_drift_margin(margined, base), margined);
-    }
-
-    #[test]
-    fn sum_dust_v_fee_saturates_over_all_spends() {
-        let empty: [DustSpend<(), InMemoryDB>; 0] = [];
-        assert_eq!(sum_dust_v_fee(empty.iter()), 0);
-        let spends = [
-            dust_spend_v_fee(1_000),
-            dust_spend_v_fee(2_500),
-            dust_spend_v_fee(7),
-        ];
-        assert_eq!(sum_dust_v_fee(spends.iter()), 3_507);
     }
 
     /// A synced dust state at `sync_time`, and the indexer's report of a tip whose dust roots are the

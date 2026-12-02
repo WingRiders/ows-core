@@ -1156,6 +1156,87 @@ mod merge_tests {
         assert_eq!(taker.spent(), [wanted_coin()]);
     }
 
+    /// The merge of the stagenet maker with a taker half that pays from one DUST note worth `dust`, sized at
+    /// `params`: what it pays, and the merged transaction the node charges, the taker's coin signed for.
+    fn merge_paid_by_spend(
+        dust: u128,
+        params: &midnight_ledger::structure::LedgerParameters,
+    ) -> Result<(u128, TxSealed), std::io::Error> {
+        let provider = provider();
+        let tip = Timestamp::from_secs(10_000_000);
+        let (_, maker, complement, taker) = registration_merge(&[wanted_coin()], tip);
+        let seg = complement.intent_segment;
+        let taker_base = taker.mock_proven(&provider).unwrap();
+        let binding_commitment = taker_base.intents.get(&seg).unwrap().binding_commitment;
+        let ratio = midnight_ledger::dust::INITIAL_DUST_PARAMETERS.night_dust_ratio as u128;
+        let notes = crate::balance_tx::dust_state_with_one_note(
+            &[0x11; 32],
+            dust / ratio,
+            Timestamp::from_secs(1_000),
+        );
+        let plan = crate::balance_tx::size_merge_dust_from(
+            &maker,
+            &taker_base,
+            seg,
+            binding_commitment,
+            &provider,
+            &notes,
+            params,
+            tip,
+        )?;
+        let section = provider
+            .mock_dust_spends(&notes, &plan, &taker_base.network_id)
+            .unwrap();
+        let mut half = taker_base.clone();
+        let mut intent = half.intents.get(&seg).unwrap().deref().clone();
+        let mut offer = intent.guaranteed_unshielded_offer.unwrap().deref().clone();
+        offer.signatures = vec![MnSig::default(); offer.inputs.len()].into();
+        intent.guaranteed_unshielded_offer = Some(Sp::new(offer));
+        intent.dust_actions = Some(Sp::new(section));
+        intent.ttl = plan.intent_ttl;
+        half.intents = half.intents.insert(seg, intent);
+        let sealed = Transaction::Standard(half)
+            .seal(<rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0));
+        Ok((plan.fee_dust, maker.merge(&sealed).unwrap()))
+    }
+
+    /// The fee prices of the stagenet block a withdrawal was refused at, under which the fee is not all
+    /// block space.
+    fn stagenet_params() -> midnight_ledger::structure::LedgerParameters {
+        let hex_str = include_str!("../testdata/stagenet_ledger_params_1568795.hex");
+        tagged_deserialize(&mut &hex::decode(hex_str.trim()).unwrap()[..]).unwrap()
+    }
+
+    /// The taker's DUST spend pays the margined fee of the merged transaction with that spend and the
+    /// taker's signature in it, not just its fee.
+    #[test]
+    fn a_merge_spend_pays_the_margined_fee_of_the_merged_transaction() {
+        for params in [
+            stagenet_params(),
+            midnight_ledger::structure::INITIAL_PARAMETERS,
+        ] {
+            let (paid, merged) = merge_paid_by_spend(50_000_000_000_000_000, &params).unwrap();
+            let margined = merged.fees_with_margin(&params, 5).unwrap();
+            // Sealing is random; a field element a byte shorter moves the fee by a few thousandths of a %.
+            assert!(
+                paid.abs_diff(margined) < margined / 1_000,
+                "pays {paid}, margined fee {margined}"
+            );
+        }
+    }
+
+    /// A taker short of the margin pays the merged fee with its whole note.
+    #[test]
+    fn a_taker_short_of_the_margin_still_pays_the_merged_fee() {
+        let params = stagenet_params();
+        let (_, merged) = merge_paid_by_spend(50_000_000_000_000_000, &params).unwrap();
+        let fee = merged.fees(&params, false).unwrap();
+        let ratio = midnight_ledger::dust::INITIAL_DUST_PARAMETERS.night_dust_ratio as u128;
+        let held = fee / 100 * 110 / ratio * ratio;
+        let (paid, _) = merge_paid_by_spend(held, &params).unwrap();
+        assert_eq!(paid, held);
+    }
+
     #[test]
     fn contracts_of_a_real_sealed_maker_are_read_from_its_intents() {
         let hex_str = include_str!("testdata/sealed_maker_stagenet.hex");

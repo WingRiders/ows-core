@@ -897,6 +897,15 @@ takes, the most DUST it can burn and the registration it signs reach the policy 
 `chain_extra.fee` and `chain_extra.dust_registrations` (see
 [How the wallet pays](#how-the-wallet-pays--chain_extrafee-and-chain_extradust_registrations)).
 
+**The price margin.** The node re-prices fees every block, so a DUST section pays the fee plus a
+margin for five blocks of the steepest rise the ledger allows (about 25%), and at least 100,000
+specks. A DUST spend is sized on the transaction as the node charges it: the spend in it, every wallet
+input signed and the whole sealed. It is done only when it pays the margined fee of that transaction,
+so a policy that caps `fee.dust_burned` has to leave room for the margin. A wallet that can pay the fee
+but not its margin pays with the whole value of the notes the fee needs, and no others, with a warning
+that the node may refuse the transaction if fees rise past that before it lands (ledger error 138). One
+that cannot pay the fee is refused before proving.
+
 **The mempool wall.** The node's fee gate does not only charge the fee: it refuses a
 transaction whose validation and guaranteed work take longer to check than its size buys it —
 `OutsideTimeToDismiss`, at least `min_time_to_dismiss` (15ms on stagenet), plus
