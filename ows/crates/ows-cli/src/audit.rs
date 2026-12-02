@@ -107,7 +107,7 @@ const FORMAT_CHARACTERS: [(char, char); 21] = [
     ('\u{E0020}', '\u{E007F}'),
 ];
 
-/// Text from outside OWS (a name, a policy's answer, a node's) as it goes into a
+/// Text from outside OWS (typed data, a name, a policy's answer, a node's) as it goes into a
 /// record's `details`: `%`, `,`, `=`, control characters, line separators and format characters are
 /// percent-encoded, so the text can neither end its own field or line, nor add another, nor change
 /// the order a viewer shows the record in, and decodes back to what it was.
@@ -444,25 +444,50 @@ pub fn log_grant_request(
     );
 }
 
+/// What a typed-data signature covered, as its record names it.
+pub struct TypedDataSummary {
+    primary_type: String,
+}
+
+/// Longest caller-supplied `primaryType` a record carries.
+const MAX_PRIMARY_TYPE: usize = 100;
+
+impl TypedDataSummary {
+    /// The primary type of typed data JSON.
+    pub fn of(typed_data_json: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(typed_data_json).ok()?;
+        let bounded = |text: &str| text.chars().take(MAX_PRIMARY_TYPE).collect::<String>();
+        Some(Self {
+            primary_type: bounded(value.get("primaryType")?.as_str()?),
+        })
+    }
+
+    fn describe(&self) -> String {
+        format!("primary_type={}", encoded(&self.primary_type))
+    }
+}
+
 /// Convenience: log a message or typed-data signing. `kind` distinguishes the two, since a typed-data
-/// signature can authorize on-chain value movement.
+/// signature can authorize on-chain value movement. Under a token the record names the key, and
+/// typed data its primary type.
 pub fn log_message_signed(
     wallet_id: &str,
     chain_id: &str,
     kind: &str,
     actor: &Actor,
+    key: Option<&ApiKeyRef>,
+    typed_data: Option<&TypedDataSummary>,
     outcome: &Outcome,
 ) {
+    let subject = typed_data
+        .map(TypedDataSummary::describe)
+        .unwrap_or_default();
     log_wallet_event(
         wallet_id,
         "sign_message",
         Some(chain_id),
         None,
-        Some(format!(
-            "kind={kind}, actor={}, {}",
-            actor.as_str(),
-            outcome.describe()
-        )),
+        Some(signing_details(kind, actor, key, &subject, outcome)),
     );
 }
 
@@ -828,6 +853,18 @@ mod tests {
         assert!(!denied.contains("ows_key_"));
     }
 
+    fn message_details(
+        actor: &Actor,
+        key: Option<&ApiKeyRef>,
+        typed_data: Option<&TypedDataSummary>,
+        outcome: &Outcome,
+    ) -> String {
+        let subject = typed_data
+            .map(TypedDataSummary::describe)
+            .unwrap_or_default();
+        signing_details("typed_data", actor, key, &subject, outcome)
+    }
+
     /// The details split the way a reader splits them: into fields at `, `, then at the first `=`.
     fn fields(details: &str) -> Vec<(&str, &str)> {
         details
@@ -836,19 +873,54 @@ mod tests {
             .collect()
     }
 
-    /// Text a policy or a name supplies stays inside its own field, and must not read as a verdict.
+    /// Text a token holder, a policy or a name supplies stays inside its own field: an EIP-712
+    /// `primaryType` can be any string, and must not read as a verdict.
     #[test]
     fn text_from_outside_neither_adds_nor_closes_a_field() {
         let forged = "Mail, outcome=denied, policy=spend-cap";
+        let typed_data =
+            TypedDataSummary::of(&serde_json::json!({ "primaryType": forged }).to_string())
+                .unwrap();
+        let key = ApiKeyRef {
+            id: "7a2f1b3c".into(),
+            name: forged.into(),
+            policy_ids: vec![forged.into(), "cap".into()],
+        };
+        let allowed = message_details(
+            &Actor::ApiKey,
+            Some(&key),
+            Some(&typed_data),
+            &Outcome::Allowed,
+        );
         let encoded = "Mail%2C outcome%3Ddenied%2C policy%3Dspend-cap";
-        let denied = Outcome::Denied {
-            policy_id: forged,
-            reason: "5,000 over\n, outcome=allowed",
-        }
-        .describe();
+        assert_eq!(
+            fields(&allowed),
+            [
+                ("kind", "typed_data"),
+                ("actor", "api_key"),
+                ("key_id", "7a2f1b3c"),
+                ("key_name", encoded),
+                ("primary_type", encoded),
+                ("outcome", "allowed"),
+                ("policy", &format!("{} cap", encoded.replace(' ', "%20"))),
+            ]
+        );
+
+        let denied = message_details(
+            &Actor::ApiKey,
+            None,
+            Some(&typed_data),
+            &Outcome::Denied {
+                policy_id: forged,
+                reason: "5,000 over\n, outcome=allowed",
+            },
+        );
         assert_eq!(
             fields(&denied),
             [
+                ("kind", "typed_data"),
+                ("actor", "api_key"),
+                ("primary_type", encoded),
                 ("outcome", "denied"),
                 ("policy", encoded),
                 ("reason", "5%2C000 over%0A%2C outcome%3Dallowed"),
@@ -885,6 +957,10 @@ mod tests {
             encoded(forged),
             "a%E2%80%A8b%E2%80%A9c%E2%80%AEd%E2%81%A6e%E2%80%8Ff%EF%BB%BFg%F3%A0%80%81h%C2%85i"
         );
+        let summary =
+            TypedDataSummary::of(&serde_json::json!({ "primaryType": forged }).to_string())
+                .unwrap();
+        assert!(summary.describe().is_ascii());
         // Each range at its ends, and the character after it, which is not one.
         for (first, last) in FORMAT_CHARACTERS {
             assert!(encoded(&first.to_string()).starts_with('%'));
@@ -899,6 +975,14 @@ mod tests {
         ] {
             assert_eq!(encoded(text), text.replace(',', "%2C"));
         }
+    }
+
+    #[test]
+    fn an_owner_record_names_no_key_and_a_message_record_stays_as_it_was() {
+        assert_eq!(
+            signing_details("message", &Actor::Owner, None, "", &Outcome::Allowed),
+            "kind=message, actor=owner, outcome=allowed"
+        );
     }
 
     /// The cut lands on a character boundary: byte `MAX_REASON` falls inside a two-byte `ñ` here, and

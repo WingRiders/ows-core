@@ -42,6 +42,7 @@ pub fn run(
             .filter(|_| under_token)
             .and_then(audit::ApiKeyRef::of_token),
         midnight: typed_data.and_then(|td| midnight_form(chain_str, td)),
+        typed_data: typed_data.and_then(audit::TypedDataSummary::of),
         actor,
     };
     if under_token {
@@ -170,6 +171,8 @@ struct Trace<'a> {
     key: Option<audit::ApiKeyRef>,
     /// The Midnight typed-data form signed, if any.
     midnight: Option<MidnightTypedDataForm>,
+    /// What typed data with a primary type (EIP-712) covers.
+    typed_data: Option<audit::TypedDataSummary>,
 }
 
 impl Trace<'_> {
@@ -191,7 +194,15 @@ impl Trace<'_> {
                 outcome,
             );
         } else {
-            audit::log_message_signed(&info.id, self.chain_str, self.kind, &self.actor, outcome);
+            audit::log_message_signed(
+                &info.id,
+                self.chain_str,
+                self.kind,
+                &self.actor,
+                self.key.as_ref(),
+                self.typed_data.as_ref(),
+                outcome,
+            );
         }
     }
 
