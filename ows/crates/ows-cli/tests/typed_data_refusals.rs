@@ -1,5 +1,5 @@
 //! `ows sign message --typed-data <path>` reads any file the process can, so a refusal of Midnight's
-//! typed data must not print what the file holds: it says what was expected, and where. Every case
+//! two forms must not print what the file holds: it says what was expected, and where. Every case
 //! here is a file with a marker in it, signed for as the owner and under a token, and the marker must
 //! not come back.
 
@@ -70,6 +70,34 @@ fn with(mut value: Value, change: impl FnOnce(&mut Value)) -> Value {
     value
 }
 
+fn authorisation() -> Value {
+    json!({
+        "scheme": "midnight:account:auth:v1",
+        "account": ACCOUNT,
+        "circuit": "swap_exact_in",
+        "args": [{"type": "Uint<64>", "value": "1"}],
+        "witnesses": [],
+        "authNonce": "0"
+    })
+}
+
+fn withdrawal() -> Value {
+    json!({
+        "scheme": "midnight:account:grant:auth:v1",
+        "account": ACCOUNT,
+        "circuit": "withdraw_unshielded",
+        "grantId": "22".repeat(32),
+        "issuedAt": "41",
+        "args": [
+            {"type": "Bytes<32>", "value": "33".repeat(32)},
+            {"type": "Uint<128>", "value": "1"},
+            {"type": "UserAddress", "value": "44".repeat(32)}
+        ],
+        "witnesses": [],
+        "nonce": "0"
+    })
+}
+
 fn draft() -> Value {
     json!({
         "chain": CHAIN, "aud": "https://a.example", "client_id": "self:x", "account": ACCOUNT,
@@ -77,9 +105,12 @@ fn draft() -> Value {
     })
 }
 
-/// Text that is no typed data at all, and drafts one member away from being signed, each with a
-/// fragment of what the refusal says instead.
+/// Text that is no typed data at all, and drafts and authorisations one member away from being
+/// signed, each with a fragment of what the refusal says instead.
 fn midnight_refusals() -> Vec<(&'static str, String, &'static str)> {
+    let auth = |case, expected, change: &dyn Fn(&mut Value)| {
+        (case, with(authorisation(), change).to_string(), expected)
+    };
     let grant = |case, expected, change: &dyn Fn(&mut Value)| {
         (case, with(draft(), change).to_string(), expected)
     };
@@ -100,6 +131,144 @@ fn midnight_refusals() -> Vec<(&'static str, String, &'static str)> {
             "a repeated key in a draft",
             format!(r#"{{"a": {{"{TEXT}": 1, "{TEXT}": 2}}}}"#),
             "grant request draft: a key appears twice in one object",
+        ),
+        (
+            "a repeated key in an authorisation",
+            format!(r#"{{"scheme": "x", "{TEXT}": 1, "{TEXT}": 2}}"#),
+            "authorisation request: a key appears twice in one object",
+        ),
+        (
+            "a key serde_json reads its own way",
+            format!(r#"{{"scheme": "x", "a": {{"$serde_json::private::{TEXT}": {NUMBER}}}}}"#),
+            "authorisation request: a key beginning with",
+        ),
+        auth(
+            "an unknown scheme",
+            "`scheme`: expected MIP-0013's midnight:account:auth:v1",
+            &|r| r["scheme"] = json!(TEXT),
+        ),
+        auth(
+            "a scheme that is a number",
+            "`scheme`: expected a string",
+            &|r| r["scheme"] = json!(NUMBER),
+        ),
+        auth("an unknown member", "a member other than `scheme`", &|r| {
+            r[TEXT] = json!(1)
+        }),
+        auth("another account", "`account`: expected 1111", &|r| {
+            r["account"] = json!(HEX)
+        }),
+        auth(
+            "an account that is not hex",
+            "`account`: expected 32 bytes of hex",
+            &|r| r["account"] = json!(TEXT),
+        ),
+        auth(
+            "an account that is a number",
+            "`account`: expected a string",
+            &|r| r["account"] = json!(NUMBER),
+        ),
+        auth(
+            "a circuit that is no identifier",
+            "`circuit`: expected a Compact identifier",
+            &|r| r["circuit"] = json!(marked),
+        ),
+        auth(
+            "a circuit too long",
+            "`circuit`: expected a name whose tag fits 64 bytes",
+            &|r| r["circuit"] = json!(TEXT.repeat(9)),
+        ),
+        auth(
+            "args that are a string",
+            "`args`: expected an array",
+            &|r| r["args"] = json!(TEXT),
+        ),
+        auth(
+            "witnesses that are a number",
+            "`witnesses`: expected an array",
+            &|r| r["witnesses"] = json!(NUMBER),
+        ),
+        auth(
+            "a nonce that is text",
+            "`authNonce`: expected a Uint<64>",
+            &|r| r["authNonce"] = json!(TEXT),
+        ),
+        auth(
+            "another scheme's member",
+            "`grantId` is not a member of this scheme's request",
+            &|r| r["grantId"] = json!(HEX),
+        ),
+        auth(
+            "an argument that is a string",
+            "args[0]: expected an object",
+            &|r| r["args"][0] = json!(TEXT),
+        ),
+        auth(
+            "an argument's unknown member",
+            "args[0]: a member other than",
+            &|r| r["args"][0][TEXT] = json!(1),
+        ),
+        auth("an unknown type", "args[0].type: expected one of", &|r| {
+            r["args"][0]["type"] = json!(TEXT)
+        }),
+        auth(
+            "a type that is a number",
+            "args[0].type: expected a string",
+            &|r| r["args"][0]["type"] = json!(NUMBER),
+        ),
+        auth(
+            "a value that is no integer",
+            "args[0].value: expected an integer",
+            &|r| r["args"][0]["value"] = json!(TEXT),
+        ),
+        auth(
+            "a value its type does not hold",
+            "args[0].value: expected an integer",
+            &|r| r["args"][0] = json!({"type": "Uint<8>", "value": NUMBER}),
+        ),
+        auth(
+            "a value that is not hex",
+            "args[0].value: expected hex",
+            &|r| r["args"][0] = json!({"type": "Bytes<32>", "value": TEXT}),
+        ),
+        auth(
+            "a value of another length",
+            "args[0].value: expected hex",
+            &|r| r["args"][0] = json!({"type": "Bytes<8675309>", "value": HEX}),
+        ),
+        auth(
+            "a struct's name",
+            "args[0].type: expected a Compact identifier",
+            &|r| r["args"][0] = json!({"type": marked, "fields": []}),
+        ),
+        auth(
+            "a struct's fields",
+            "args[0].fields: expected an array",
+            &|r| r["args"][0] = json!({"type": TEXT, "fields": NUMBER}),
+        ),
+        auth(
+            "a value inside a struct",
+            "args[0].fields[0].value: expected an integer",
+            &|r| {
+                r["args"][0] = json!({"type": "S", "fields": [{"type": "Uint<8>", "value": TEXT}]})
+            },
+        ),
+        (
+            "a withdrawal re-typed",
+            with(
+                withdrawal(),
+                |r| {
+                    r["args"][0] =
+                        json!({"type": TEXT, "fields": [{"type": "Bytes<32>", "value": HEX}]})
+                },
+            )
+            .to_string(),
+            "expected args [Bytes<32>, Uint<128>, UserAddress] and witnesses []",
+        ),
+        (
+            "a grant's id",
+            with(withdrawal(), |r| r["grantId"] = json!(TEXT)).to_string(),
+            "`grantId`: expected 32 bytes of hex",
         ),
         grant(
             "a draft's chain",
@@ -146,7 +315,7 @@ fn a_refusal_prints_nothing_of_the_file() {
     }
     assert!(faults.is_empty(), "{}", faults.join(""));
     // What is one member away from each case is signed.
-    for request in [draft()] {
+    for request in [authorisation(), withdrawal(), draft()] {
         let path = file(&vault, &request.to_string());
         let output = sign(&vault, "", &path);
         assert!(output.status.success(), "{}", printed(&output));

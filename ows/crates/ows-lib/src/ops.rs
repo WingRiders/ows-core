@@ -1047,7 +1047,8 @@ pub fn signs_typed_data(chain: &ows_core::Chain) -> bool {
 }
 
 /// Sign typed structured data in the chain's typed-data form (EIP-712 on EVM chains; on Midnight
-/// MIP-0033's grant request, signed by a key-only JubJub wallet for the account its key is bound
+/// MIP-0033's grant request and in-circuit authorisations, MIP-0013's or a grant withdrawal under
+/// MIP-0033's grant scheme, signed by a key-only JubJub wallet for the account its key is bound
 /// to). Returns the hex-encoded signature, and in `signed_data` the typed data as signed when the
 /// signer completed it (a Midnight grant request). A chain whose signer has no typed-data form
 /// refuses.

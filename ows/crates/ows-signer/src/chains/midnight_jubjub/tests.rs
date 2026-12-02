@@ -98,7 +98,8 @@ const IDENTITY: [u8; 64] = {
 };
 
 /// With the identity as the key, `s·G == R + c·pk` holds for any `R = s·G`, whatever `c` is, so
-/// anyone could sign as it. The verifier must refuse it as a key, and refuse it as `R`.
+/// anyone could sign as it. The digest verifier must refuse it as a key, and refuse it as `R` (the
+/// ground verifier's case is `midnight_auth`'s `a_small_order_key_never_verifies`).
 #[test]
 fn signatures_forged_for_the_identity_key_are_refused() {
     let s = EmbeddedFr::from(5_u64);

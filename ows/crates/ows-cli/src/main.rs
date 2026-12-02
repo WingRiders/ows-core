@@ -165,8 +165,9 @@ enum SignCommands {
         #[arg(long, default_value = "utf8")]
         encoding: String,
         /// Typed data JSON: EIP-712, inline, on EVM chains; on Midnight, inline or a path to a file
-        /// holding it (a value not starting with `{` is a path), a MIP-0033 grant request draft,
-        /// signed by a bound key-only JubJub wallet
+        /// holding it (a value not starting with `{` is a path), a MIP-0033 grant request draft, or
+        /// an authorisation request under MIP-0013's scheme or MIP-0033's grant scheme (a
+        /// withdrawal), signed by a bound key-only JubJub wallet
         #[arg(long)]
         typed_data: Option<String>,
         /// Account index (default: 0, or the wallet's stored account on Midnight)

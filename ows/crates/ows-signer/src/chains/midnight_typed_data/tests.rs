@@ -1,4 +1,5 @@
 use super::*;
+use crate::chains::midnight_auth::{verify_authorisation_signature, AUTHORISATION_SIGNATURE_LEN};
 use crate::chains::midnight_jubjub::{
     grant_request_validity, request_digest, verify_digest_signature, DIGEST_SIGNATURE_LEN,
 };
@@ -82,11 +83,18 @@ fn a_grant_request_draft_is_described_for_the_policies() {
 }
 
 /// serde_json reads an object whose first key is its own private token as the number (or raw JSON)
-/// inside, where every other parser sees an object. Such a key is refused wherever it stands
+/// inside, where every other parser sees an object. Both forms refuse such a key wherever it stands
 /// and however it is escaped, so a policy reading `raw_json` sees the value OWS signs.
 #[test]
-fn a_key_serde_json_reads_as_its_own_is_refused() {
+fn a_key_serde_json_reads_as_its_own_is_refused_in_both_forms() {
     let (_, pk) = key_pair();
+    let authorisation = json!({
+        "scheme": "midnight:account:auth:v1", "account": ACCOUNT, "circuit": "set_note",
+        "args": [{"type": "Note", "fields": [{"type": "Uint<64>", "value": 5}]}],
+        "witnesses": [], "authNonce": 7
+    })
+    .to_string();
+    typed_data_context(CHAIN, &bound(&pk), &authorisation).unwrap();
     let mut cases = Vec::new();
     for key in [
         "$serde_json::private::Number",
@@ -95,6 +103,8 @@ fn a_key_serde_json_reads_as_its_own_is_refused() {
         "$serde_json::private::Other",
     ] {
         cases.extend([
+            authorisation.replace("7", &format!(r#"{{"{key}":"7"}}"#)),
+            authorisation.replace(r#""value":5"#, &format!(r#""value":{{"{key}" : "5"}}"#)),
             draft().replace(r#""slot":0"#, &format!(r#""slot":{{"{key}":"0"}}"#)),
             draft().replace(r#""slot":0"#, &format!(r#""slot":0,"{key}":"0""#)),
             draft().replace(r#"{"chain""#, &format!(r#"{{"{key}":"0","chain""#)),
@@ -166,6 +176,339 @@ fn a_secret_that_is_not_the_listed_key_signs_nothing() {
     let (_, pk) = key_pair();
     let (other, _) = key_pair();
     let err = sign_typed_data(CHAIN, &bound(&pk), other.to_secret().expose(), &draft())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not match the public key"), "{err}");
+}
+
+/// A grant withdrawal of `operation` for `account`, as an authorisation under MIP-0033's grant
+/// scheme: the operation's arguments in the circuit's order and, on the shielded twins, the coin the
+/// call consumes as its witness value.
+fn withdrawal(operation: &str, account: &str) -> String {
+    let (args, witnesses) = if operation == "withdraw_unshielded" {
+        (
+            json!([
+                {"type": "Bytes<32>", "value": "44".repeat(32)},
+                {"type": "Uint<128>", "value": "300000"},
+                {"type": "UserAddress", "value": "77".repeat(32)}
+            ]),
+            json!([]),
+        )
+    } else {
+        let recipient = if operation == "withdraw_shielded" {
+            "ZswapCoinPublicKey"
+        } else {
+            "ContractAddress"
+        };
+        (
+            json!([
+                {"type": recipient, "value": "33".repeat(32)},
+                {"type": "Bytes<32>", "value": "44".repeat(32)},
+                {"type": "Uint<128>", "value": "300000"},
+                {"type": "Bytes<192>", "value": "ab".repeat(192)},
+                {"type": "Bytes<32>", "value": "55".repeat(32)}
+            ]),
+            json!([{"type": "QualifiedShieldedCoinInfo", "fields": [
+                {"type": "Bytes<32>", "value": "66".repeat(32)},
+                {"type": "Bytes<32>", "value": "44".repeat(32)},
+                {"type": "Uint<128>", "value": "450000"},
+                {"type": "Uint<64>", "value": "1093"}
+            ]}]),
+        )
+    };
+    json!({
+        "scheme": "midnight:account:grant:auth:v1",
+        "account": account,
+        "circuit": operation,
+        "grantId": "9c".repeat(32),
+        "issuedAt": "41",
+        "args": args,
+        "witnesses": witnesses,
+        "nonce": "0"
+    })
+    .to_string()
+}
+
+const OPERATIONS: [&str; 3] = [
+    "withdraw_shielded",
+    "withdraw_shielded_to_contract",
+    "withdraw_unshielded",
+];
+
+/// A grant withdrawal's policy context is an authorisation's: the operation as the primary type,
+/// its tag as the domain, and the grant's own members under MIP-0033's names, with no call record.
+#[test]
+fn a_withdrawal_is_described_with_its_grant_members_args_and_witnesses() {
+    let (_, pk) = key_pair();
+    let json = withdrawal("withdraw_shielded", ACCOUNT);
+    let context = typed_data_context(CHAIN, &bound(&pk), &json).unwrap();
+    assert_eq!(context.primary_type, "withdraw_shielded");
+    assert_eq!(
+        context.domain_name.as_deref(),
+        Some("midnight:account:grant:auth:v1:withdraw_shielded")
+    );
+    assert_eq!(context.verifying_contract.as_deref(), Some(ACCOUNT));
+    assert_eq!(context.raw_json, json);
+    let request: Value = serde_json::from_str(&json).unwrap();
+    // The arguments then the coin, each value at its width, integers little-endian.
+    let signed_bytes = [
+        "33".repeat(32),
+        "44".repeat(32),
+        "e0930400000000000000000000000000".into(),
+        "ab".repeat(192),
+        "55".repeat(32),
+        "66".repeat(32),
+        "44".repeat(32),
+        "d0dd0600000000000000000000000000".into(),
+        "4504000000000000".into(),
+    ]
+    .concat();
+    assert_eq!(
+        context.chain_extra,
+        Some(json!({
+            "public_key": pk,
+            "circuit": "withdraw_shielded",
+            "args": request["args"],
+            "witnesses": request["witnesses"],
+            "types_checked": true,
+            "signed_bytes": signed_bytes,
+            "grant_id": "9c".repeat(32),
+            "issued_at": "41",
+            "nonce": "0"
+        }))
+    );
+}
+
+/// A policy compares text, so one call has to read the same however its caller writes it; only
+/// `raw_json` stays as sent. Each spelling is the same challenge, so one signature fits them all.
+#[test]
+fn one_call_written_differently_gives_the_policy_the_same_values() {
+    let (key, pk) = key_pair();
+    let plain = withdrawal("withdraw_shielded", ACCOUNT);
+    let upper = |byte: &str, len: usize| format!("0x{}", byte.repeat(len).to_uppercase());
+    let mut padded: Value = serde_json::from_str(&plain).unwrap();
+    padded["args"][2]["value"] = json!("0300000");
+    padded["witnesses"][0]["fields"][3]["value"] = json!("01093");
+    let mut numbers: Value = serde_json::from_str(&plain).unwrap();
+    numbers["args"][2]["value"] = json!(300000);
+    numbers["witnesses"][0]["fields"][2]["value"] = json!(450000);
+    let mut hex_case: Value = serde_json::from_str(&plain).unwrap();
+    hex_case["args"][3]["value"] = json!(upper("ab", 192));
+    hex_case["witnesses"][0]["fields"][0]["value"] = json!(upper("66", 32));
+
+    let expected = typed_data_context(CHAIN, &bound(&pk), &plain).unwrap();
+    let signed = sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &plain).unwrap();
+    for json in [padded, numbers, hex_case].map(|request| request.to_string()) {
+        let context = typed_data_context(CHAIN, &bound(&pk), &json).unwrap();
+        assert_eq!(context.raw_json, json);
+        assert_eq!(context.chain_extra, expected.chain_extra);
+        verify_authorisation_signature(
+            &hex::decode(&pk).unwrap(),
+            &AuthorisationRequest::parse(&json).unwrap(),
+            &signed.output.signature,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn every_withdrawal_signs_in_the_ground_form_and_verifies() {
+    let (key, pk) = key_pair();
+    for operation in OPERATIONS {
+        let json = withdrawal(operation, ACCOUNT);
+        let signed = sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &json).unwrap();
+        assert!(signed.signed_data.is_none());
+        assert_eq!(signed.output.signature.len(), AUTHORISATION_SIGNATURE_LEN);
+        verify_authorisation_signature(
+            &hex::decode(&pk).unwrap(),
+            &AuthorisationRequest::parse(&json).unwrap(),
+            &signed.output.signature,
+        )
+        .unwrap_or_else(|e| panic!("{operation}: {e}"));
+    }
+}
+
+#[test]
+fn a_withdrawal_for_another_account_or_network_is_refused() {
+    let (key, pk) = key_pair();
+    let other = withdrawal("withdraw_shielded", &"22".repeat(32));
+    let err = refusal(&bound(&pk), &other);
+    assert!(
+        err.contains(&format!(
+            "`account`: expected {ACCOUNT}, the account the wallet's key is bound to"
+        )),
+        "{err}"
+    );
+    assert!(sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &other).is_err());
+
+    let json = withdrawal("withdraw_shielded", ACCOUNT);
+    assert!(typed_data_context("midnight:preview", &bound(&pk), &json)
+        .unwrap_err()
+        .to_string()
+        .contains("not to an account on midnight:preview"));
+    assert!(refusal(&KeyType::Mnemonic, &json).contains("key-only JubJub wallet"));
+}
+
+/// An authorisation request in MIP-0013's terms, for `account`: a circuit with a struct argument and
+/// a witness value.
+fn authorisation(account: &str) -> String {
+    json!({
+        "scheme": "midnight:account:auth:v1",
+        "account": account,
+        "circuit": "swap_exact_in",
+        "args": [
+            {"type": "Order", "fields": [
+                {"type": "Bytes<32>", "value": "44".repeat(32)},
+                {"type": "Uint<128>", "value": "300000"},
+                {"type": "ContractAddress", "value": "aa".repeat(32)}
+            ]},
+            {"type": "Uint<64>", "value": "1798200000"}
+        ],
+        "witnesses": [{"type": "Bytes<32>", "value": "66".repeat(32)}],
+        "authNonce": "7"
+    })
+    .to_string()
+}
+
+#[test]
+fn typed_data_forms_are_told_apart_by_their_top_level_members() {
+    assert_eq!(
+        MidnightTypedDataForm::of(&authorisation(ACCOUNT)),
+        Some(MidnightTypedDataForm::Authorisation)
+    );
+    assert_eq!(
+        MidnightTypedDataForm::of(&withdrawal("withdraw_shielded", ACCOUNT)),
+        Some(MidnightTypedDataForm::Authorisation)
+    );
+    assert_eq!(
+        MidnightTypedDataForm::of(&draft()),
+        Some(MidnightTypedDataForm::GrantRequest)
+    );
+    assert_eq!(MidnightTypedDataForm::of("[]"), None);
+    assert_eq!(MidnightTypedDataForm::of("not json"), None);
+}
+
+#[test]
+fn an_authorisation_is_described_with_its_circuit_args_and_witnesses() {
+    let (_, pk) = key_pair();
+    let json = authorisation(ACCOUNT);
+    let context = typed_data_context(CHAIN, &bound(&pk), &json).unwrap();
+    assert_eq!(context.primary_type, "swap_exact_in");
+    assert_eq!(
+        context.domain_name.as_deref(),
+        Some("midnight:account:auth:v1:swap_exact_in")
+    );
+    assert_eq!(context.verifying_contract.as_deref(), Some(ACCOUNT));
+    assert_eq!(context.domain_chain_id, None);
+    assert_eq!(context.domain_version, None);
+    assert_eq!(context.raw_json, json);
+    let request: Value = serde_json::from_str(&json).unwrap();
+    let signed_bytes = [
+        "44".repeat(32),
+        "e0930400000000000000000000000000".into(),
+        "aa".repeat(32),
+        "c05a2e6b00000000".into(),
+        "66".repeat(32),
+    ]
+    .concat();
+    assert_eq!(
+        context.chain_extra,
+        Some(json!({
+            "public_key": pk,
+            "circuit": "swap_exact_in",
+            "args": request["args"],
+            "witnesses": request["witnesses"],
+            "types_checked": false,
+            "signed_bytes": signed_bytes,
+            "auth_nonce": "7"
+        }))
+    );
+}
+
+/// `contracts` is what OWS reads from a transaction it funds. An authorisation's typing is the
+/// caller's, so under neither scheme does it come in that shape, which policies trust.
+#[test]
+fn an_authorisation_carries_no_call_record() {
+    let (_, pk) = key_pair();
+    for json in [
+        authorisation(ACCOUNT),
+        withdrawal("withdraw_shielded", ACCOUNT),
+    ] {
+        let context = typed_data_context(CHAIN, &bound(&pk), &json).unwrap();
+        let extra = context.chain_extra.unwrap();
+        assert!(extra.get("contracts").is_none(), "{extra}");
+        for given in ["args", "types_checked", "signed_bytes"] {
+            assert!(extra.get(given).is_some(), "{given}: {extra}");
+        }
+    }
+}
+
+#[test]
+fn an_authorisation_signs_in_the_ground_form_and_verifies() {
+    let (key, pk) = key_pair();
+    let json = authorisation(ACCOUNT);
+    let signed = sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &json).unwrap();
+    assert!(signed.signed_data.is_none());
+    assert_eq!(signed.output.signature.len(), AUTHORISATION_SIGNATURE_LEN);
+    assert_eq!(
+        signed.output.public_key.as_deref(),
+        Some(&hex::decode(&pk).unwrap()[..])
+    );
+    verify_authorisation_signature(
+        &hex::decode(&pk).unwrap(),
+        &AuthorisationRequest::parse(&json).unwrap(),
+        &signed.output.signature,
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_authorisation_for_another_account_network_or_scheme_is_refused() {
+    let (key, pk) = key_pair();
+    let other = authorisation(&"22".repeat(32));
+    let err = refusal(&bound(&pk), &other);
+    assert!(
+        err.contains(&format!(
+            "`account`: expected {ACCOUNT}, the account the wallet's key is bound to"
+        )),
+        "{err}"
+    );
+    assert!(sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &other).is_err());
+
+    let json = authorisation(ACCOUNT);
+    let err = typed_data_context("midnight:preview", &bound(&pk), &json)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "bound to {CHAIN}:{ACCOUNT}, not to an account on midnight:preview"
+        )),
+        "{err}"
+    );
+    assert!(sign_typed_data(
+        "midnight:preview",
+        &bound(&pk),
+        key.to_secret().expose(),
+        &json
+    )
+    .is_err());
+
+    let other_scheme = json.replace("midnight:account:auth:v1", "midnight:account:auth:v2");
+    assert!(refusal(&bound(&pk), &other_scheme).contains("`scheme`: expected MIP-0013's"));
+}
+
+#[test]
+fn only_a_bound_key_only_jubjub_wallet_signs_an_authorisation() {
+    let (key, pk) = key_pair();
+    let json = authorisation(ACCOUNT);
+    assert!(refusal(&key_only(&pk, None), &json).contains("bound to nothing"));
+    assert!(refusal(&KeyType::Mnemonic, &json).contains("key-only JubJub wallet"));
+    assert!(refusal(&KeyType::PrivateKey, &json).contains("key-only JubJub wallet"));
+    for unfit in [key_only(&pk, None), KeyType::Mnemonic] {
+        assert!(sign_typed_data(CHAIN, &unfit, key.to_secret().expose(), &json).is_err());
+    }
+    let (other, _) = key_pair();
+    let err = sign_typed_data(CHAIN, &bound(&pk), other.to_secret().expose(), &json)
         .unwrap_err()
         .to_string();
     assert!(err.contains("does not match the public key"), "{err}");

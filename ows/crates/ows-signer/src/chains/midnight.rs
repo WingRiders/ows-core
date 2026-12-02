@@ -1491,7 +1491,8 @@ impl ChainSigner for MidnightSigner {
         true
     }
 
-    /// Midnight's typed data is MIP-0033's grant request, signed by a key-only JubJub
+    /// Midnight's typed data is MIP-0033's grant request and in-circuit authorisation requests
+    /// (MIP-0013's scheme, or MIP-0033's grant scheme for a withdrawal), signed by a key-only JubJub
     /// wallet for the account its key is bound to: see [`super::midnight_typed_data`]. A mnemonic
     /// wallet's keys sign none.
     fn typed_data_context(

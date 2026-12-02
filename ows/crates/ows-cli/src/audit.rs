@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use ows_core::Config;
+use ows_signer::chains::midnight_auth::{AUTH_SCHEME, AUTH_SCHEMES};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
@@ -447,29 +448,97 @@ pub fn log_grant_request(
 /// What a typed-data signature covered, as its record names it.
 pub struct TypedDataSummary {
     primary_type: String,
+    grant_id: Option<String>,
+    /// An in-circuit authorisation's scheme (MIP-0013's or MIP-0033's grant scheme), beside which
+    /// its record names the account.
+    scheme: Option<&'static str>,
+    account: Option<String>,
 }
 
 /// Longest caller-supplied `primaryType` a record carries.
 const MAX_PRIMARY_TYPE: usize = 100;
 
 impl TypedDataSummary {
-    /// The primary type of typed data JSON.
+    /// The primary type of typed data JSON; for a Midnight authorisation request (no
+    /// `primaryType`, one of the two authorisation schemes) its circuit as the primary type, its
+    /// scheme, its account and, under the grant scheme, its grant id.
     pub fn of(typed_data_json: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(typed_data_json).ok()?;
         let bounded = |text: &str| text.chars().take(MAX_PRIMARY_TYPE).collect::<String>();
+        let hex32 = |text: &str| {
+            let digits = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .unwrap_or(text);
+            (digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| digits.to_ascii_lowercase())
+        };
+        let scheme = value
+            .get("scheme")
+            .and_then(|s| s.as_str())
+            .and_then(|s| AUTH_SCHEMES.into_iter().find(|known| *known == s));
+        if let (None, Some(scheme)) = (value.get("primaryType"), scheme) {
+            return Some(Self {
+                primary_type: bounded(value.get("circuit")?.as_str()?),
+                grant_id: (scheme != AUTH_SCHEME)
+                    .then(|| {
+                        value
+                            .get("grantId")
+                            .and_then(|g| g.as_str())
+                            .and_then(hex32)
+                    })
+                    .flatten(),
+                scheme: Some(scheme),
+                account: value
+                    .get("account")
+                    .and_then(|a| a.as_str())
+                    .and_then(hex32),
+            });
+        }
         Some(Self {
             primary_type: bounded(value.get("primaryType")?.as_str()?),
+            grant_id: None,
+            scheme: None,
+            account: None,
         })
     }
 
+    /// The operation a record of this signature is written under: an in-circuit authorisation's
+    /// own, `sign_authorisation`, since what it authorises is a contract call; any other typed data
+    /// is recorded as `sign_message`.
+    fn operation(&self) -> &'static str {
+        if self.scheme.is_some() {
+            "sign_authorisation"
+        } else {
+            "sign_message"
+        }
+    }
+
+    /// An in-circuit authorisation's scheme; `None` for any other typed data.
+    pub fn scheme(&self) -> Option<&'static str> {
+        self.scheme
+    }
+
     fn describe(&self) -> String {
-        format!("primary_type={}", encoded(&self.primary_type))
+        let mut subject = format!("primary_type={}", encoded(&self.primary_type));
+        if let Some(grant_id) = &self.grant_id {
+            subject.push_str(&format!(", grant_id={grant_id}"));
+        }
+        if let Some(scheme) = self.scheme {
+            subject.push_str(&format!(", scheme={scheme}"));
+        }
+        if let Some(account) = &self.account {
+            subject.push_str(&format!(", account={account}"));
+        }
+        subject
     }
 }
 
 /// Convenience: log a message or typed-data signing. `kind` distinguishes the two, since a typed-data
 /// signature can authorize on-chain value movement. Under a token the record names the key, and
-/// typed data its primary type.
+/// typed data its primary type. An in-circuit authorisation, under either scheme, is recorded under
+/// its own operation, `sign_authorisation`, with its scheme, account and (for a grant) grant id;
+/// everything else under `sign_message`.
 pub fn log_message_signed(
     wallet_id: &str,
     chain_id: &str,
@@ -484,7 +553,7 @@ pub fn log_message_signed(
         .unwrap_or_default();
     log_wallet_event(
         wallet_id,
-        "sign_message",
+        typed_data.map_or("sign_message", TypedDataSummary::operation),
         Some(chain_id),
         None,
         Some(signing_details(kind, actor, key, &subject, outcome)),
@@ -581,6 +650,7 @@ pub fn log_audit_at(entry: &AuditEntry, vault_path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ows_signer::chains::midnight_auth::GRANT_AUTH_SCHEME;
     use std::io::BufRead;
 
     #[test]
@@ -853,6 +923,15 @@ mod tests {
         assert!(!denied.contains("ows_key_"));
     }
 
+    fn withdrawal() -> TypedDataSummary {
+        TypedDataSummary::of(&format!(
+            r#"{{"scheme":"midnight:account:grant:auth:v1","account":"{}","circuit":"withdraw_shielded","grantId":"{}","issuedAt":"41","args":[],"witnesses":[],"nonce":"7"}}"#,
+            "ab".repeat(32),
+            "9C".repeat(32)
+        ))
+        .unwrap()
+    }
+
     fn message_details(
         actor: &Actor,
         key: Option<&ApiKeyRef>,
@@ -863,6 +942,43 @@ mod tests {
             .map(TypedDataSummary::describe)
             .unwrap_or_default();
         signing_details("typed_data", actor, key, &subject, outcome)
+    }
+
+    /// A typed-data signature under a token names the key, the policy that decided and its verdict,
+    /// and never the token.
+    #[test]
+    fn a_token_typed_data_record_names_the_key_and_the_deciding_policy() {
+        let allowed = message_details(
+            &Actor::ApiKey,
+            Some(&agent_key()),
+            Some(&withdrawal()),
+            &Outcome::Allowed,
+        );
+        assert_eq!(
+            allowed,
+            format!(
+                "kind=typed_data, actor=api_key, key_id=7a2f1b3c, key_name=treasury-agent, \
+                 primary_type=withdraw_shielded, grant_id={}, scheme=midnight:account:grant:auth:v1, \
+                 account={}, outcome=allowed, policy=passport-grant",
+                "9c".repeat(32),
+                "ab".repeat(32)
+            )
+        );
+
+        let denied = message_details(
+            &Actor::ApiKey,
+            Some(&agent_key()),
+            Some(&withdrawal()),
+            &Outcome::Denied {
+                policy_id: "passport-grant",
+                reason: "[R1] your rule: 400 000 > 300 000",
+            },
+        );
+        assert!(denied.contains("key_name=treasury-agent"));
+        assert!(denied.ends_with(
+            "outcome=denied, policy=passport-grant, reason=[R1] your rule: 400 000 > 300 000"
+        ));
+        assert!(!denied.contains("ows_key_"));
     }
 
     /// The details split the way a reader splits them: into fields at `, `, then at the first `=`.
@@ -979,10 +1095,85 @@ mod tests {
 
     #[test]
     fn an_owner_record_names_no_key_and_a_message_record_stays_as_it_was() {
+        let details = message_details(&Actor::Owner, None, Some(&withdrawal()), &Outcome::Allowed);
+        assert!(details.starts_with("kind=typed_data, actor=owner, primary_type=withdraw_shielded"));
+        assert!(details.ends_with("outcome=allowed"));
         assert_eq!(
             signing_details("message", &Actor::Owner, None, "", &Outcome::Allowed),
             "kind=message, actor=owner, outcome=allowed"
         );
+    }
+
+    fn authorisation(account: &str) -> String {
+        format!(
+            r#"{{"scheme":"midnight:account:auth:v1","account":"{account}","circuit":"swap_exact_in","args":[],"witnesses":[],"authNonce":"7"}}"#
+        )
+    }
+
+    /// An authorisation record names the circuit as its primary type, the scheme and the account,
+    /// beside the actor and the verdict.
+    #[test]
+    fn an_authorisation_record_names_its_circuit_scheme_and_account() {
+        let summary =
+            TypedDataSummary::of(&authorisation(&format!("0x{}", "AB".repeat(32)))).unwrap();
+        assert_eq!(
+            message_details(&Actor::Owner, None, Some(&summary), &Outcome::Allowed),
+            format!(
+                "kind=typed_data, actor=owner, primary_type=swap_exact_in, \
+                 scheme=midnight:account:auth:v1, account={}, outcome=allowed",
+                "ab".repeat(32)
+            )
+        );
+        let denied = message_details(
+            &Actor::ApiKey,
+            Some(&agent_key()),
+            Some(&summary),
+            &Outcome::Denied {
+                policy_id: "dex-only",
+                reason: "amount 400000 > 300000",
+            },
+        );
+        assert_eq!(
+            denied,
+            format!(
+                "kind=typed_data, actor=api_key, key_id=7a2f1b3c, key_name=treasury-agent, \
+                 primary_type=swap_exact_in, scheme=midnight:account:auth:v1, account={}, \
+                 outcome=denied, policy=dex-only, reason=amount 400000 > 300000",
+                "ab".repeat(32)
+            )
+        );
+
+        // Recorded under its own operation, as a grant withdrawal is, unlike any other typed data.
+        assert_eq!(summary.operation(), "sign_authorisation");
+        assert_eq!(withdrawal().operation(), "sign_authorisation");
+        let permit = TypedDataSummary::of(r#"{"primaryType":"Permit","domain":{}}"#).unwrap();
+        assert_eq!(permit.operation(), "sign_message");
+        assert!(permit.grant_id.is_none() && permit.scheme.is_none());
+
+        let malformed = TypedDataSummary::of(&authorisation("x, y=z")).unwrap();
+        assert!(malformed.account.is_none());
+        assert_eq!(malformed.scheme, Some(AUTH_SCHEME));
+        let other_scheme = authorisation(&"ab".repeat(32)).replace("auth:v1", "auth:v2");
+        assert!(TypedDataSummary::of(&other_scheme).is_none());
+    }
+
+    #[test]
+    fn a_grant_id_that_is_not_32_bytes_of_hex_is_left_out() {
+        let malformed = TypedDataSummary::of(
+            r#"{"scheme":"midnight:account:grant:auth:v1","account":"x","circuit":"withdraw_shielded","grantId":"x, y=z"}"#,
+        )
+        .unwrap();
+        assert!(malformed.grant_id.is_none());
+        assert_eq!(malformed.scheme, Some(GRANT_AUTH_SCHEME));
+        // MIP-0013 has no grant id, whatever the request carries.
+        let account = TypedDataSummary::of(&authorisation(&"ab".repeat(32)).replace(
+            r#""authNonce""#,
+            &format!(r#""grantId":"{}","authNonce""#, "9c".repeat(32)),
+        ))
+        .unwrap();
+        assert!(account.grant_id.is_none());
+        assert!(TypedDataSummary::of("not json").is_none());
+        assert!(TypedDataSummary::of(r#"{"chain":"midnight:stagenet"}"#).is_none());
     }
 
     /// The cut lands on a character boundary: byte `MAX_REASON` falls inside a two-byte `ñ` here, and

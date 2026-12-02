@@ -4,6 +4,7 @@ pub mod cosmos;
 pub mod evm;
 pub mod filecoin;
 pub mod midnight;
+pub mod midnight_auth;
 pub mod midnight_jubjub;
 mod midnight_typed_data;
 pub mod nano;

@@ -1,7 +1,11 @@
 //! Midnight JubJub keys as grantees of scoped grants (MIP-0033): a key an account contract issues a
 //! grant to, never derived from a seed. Here such a key signs the grant request that names it, in
 //! the off-chain form of §3.4 over the request digest of §9.2 (plain SHA-256 over a little-endian
-//! concatenation).
+//! concatenation), and holds the ground Schnorr signing every in-circuit authorisation uses.
+//!
+//! What the key authorises in-circuit, a grant withdrawal (MIP-0033 §6.3) or the MIP-0013
+//! authorisation of any contract that registers it, is laid out by [`super::midnight_auth`]: both
+//! are one challenge template, and the caller's values are typed there.
 //!
 //! Nothing here reads a wallet or a vault: callers hand in the key, the request and the account it
 //! must name.
@@ -40,7 +44,11 @@ pub const GRANT_REQUEST_LIFETIME_SECS: u64 = 600;
 pub const PUBLIC_KEY_LEN: usize = 64;
 /// An off-chain signature: `R.x ‖ R.y ‖ s`.
 pub const DIGEST_SIGNATURE_LEN: usize = 96;
+/// A signature over a ground challenge: `R.x ‖ R.y ‖ s ‖ u64le(grind_nonce)`.
+pub(crate) const GROUND_SIGNATURE_LEN: usize = 104;
 
+// A ground challenge lands below r_J about once in 17 grind nonces.
+const MAX_GRIND_NONCE: u64 = 10_000;
 const NONCE_TAG: &[u8] = b"ows:midnight:grant-key:nonce:v1";
 /// Members the key's owner adds to a draft; a draft that already carries one is refused.
 const COMPLETED_MEMBERS: [&str; 5] = ["v", "grantee", "iat", "exp", "nonce"];
@@ -121,6 +129,32 @@ impl JubjubKey {
         signature[..64].copy_from_slice(&big_r);
         signature[64..].copy_from_slice(&s.as_le_bytes());
         Ok(signature)
+    }
+
+    /// Schnorr over a ground challenge: a nonce hedged over `nonce_message`, `R = r·G`, then
+    /// `challenge(R, grind_nonce)` for `grind_nonce = 0, 1, …` until its little-endian value is below
+    /// r_J, and `s = r + c·sk`. Returns `R.x ‖ R.y ‖ s ‖ u64le(grind_nonce)`.
+    pub(crate) fn sign_ground(
+        &self,
+        nonce_message: &[&[u8]],
+        challenge: impl Fn(&EmbeddedGroupAffine, u64) -> Result<[u8; 32], SignerError>,
+    ) -> Result<[u8; GROUND_SIGNATURE_LEN], SignerError> {
+        let r = self.nonce(nonce_message)?;
+        let big_r = EmbeddedGroupAffine::generator() * *r;
+        for grind in 0..MAX_GRIND_NONCE {
+            let Some(c) = EmbeddedFr::from_le_bytes(&challenge(&big_r, grind)?) else {
+                continue;
+            };
+            let s = *r + c * *self.sk;
+            let mut signature = [0u8; GROUND_SIGNATURE_LEN];
+            signature[..64].copy_from_slice(&encode_point(&big_r)?);
+            signature[64..96].copy_from_slice(&s.as_le_bytes());
+            signature[96..].copy_from_slice(&grind.to_le_bytes());
+            return Ok(signature);
+        }
+        Err(SignerError::SigningFailed(format!(
+            "no challenge below r_J within {MAX_GRIND_NONCE} grind nonces"
+        )))
     }
 
     /// Complete `draft` with this key, a fresh nonce and `now` as its `iat` (UNIX seconds), then
@@ -340,6 +374,25 @@ pub fn verify_digest_signature(
     let s = EmbeddedFr::from_le_bytes(&signature[64..])
         .ok_or_else(|| invalid("signature s is not below r_J"))?;
     let c = digest_challenge(&signature[..64], public_key, digest);
+    check_equation(&big_r, &pk, c, s)
+}
+
+/// Verify a signature of [`JubjubKey::sign_ground`] under the key `public_key` (wire form):
+/// `challenge(R, pk, grind_nonce)` must be below r_J, and `s·G == R + c·pk`.
+pub(crate) fn verify_ground(
+    public_key: &[u8],
+    signature: &[u8],
+    challenge: impl Fn(&EmbeddedGroupAffine, &EmbeddedGroupAffine, u64) -> Result<[u8; 32], SignerError>,
+) -> Result<(), SignerError> {
+    check_len("signature", signature, GROUND_SIGNATURE_LEN)?;
+    let pk = public_key_point(public_key)?;
+    let big_r = point_from_wire(&signature[..64])
+        .ok_or_else(|| invalid("signature R is the identity or not a JubJub subgroup point"))?;
+    let s = EmbeddedFr::from_le_bytes(&signature[64..96])
+        .ok_or_else(|| invalid("signature s is not below r_J"))?;
+    let grind = u64::from_le_bytes(signature[96..].try_into().expect("8 bytes"));
+    let c = EmbeddedFr::from_le_bytes(&challenge(&big_r, &pk, grind)?)
+        .ok_or_else(|| invalid("challenge is not below r_J"))?;
     check_equation(&big_r, &pk, c, s)
 }
 

@@ -1,3 +1,4 @@
+use ows_signer::chains::midnight_auth::signature_fields;
 use ows_signer::chains::midnight_jubjub::{
     grant_request_proof, grant_request_validity, request_digest, GRANT_REQUEST_LIFETIME_SECS,
 };
@@ -17,7 +18,7 @@ pub fn run(
     json_output: bool,
     address: Option<&str>,
 ) -> Result<(), CliError> {
-    // Midnight's typed data may come from a file. Any other chain's typed data is the value itself.
+    // Midnight's two forms may come from a file. Any other chain's typed data is the value itself.
     let from_file = typed_data
         .filter(|_| is_midnight(chain_str))
         .map(|value| super::json_arg("typed-data", value))
@@ -171,7 +172,7 @@ struct Trace<'a> {
     key: Option<audit::ApiKeyRef>,
     /// The Midnight typed-data form signed, if any.
     midnight: Option<MidnightTypedDataForm>,
-    /// What typed data with a primary type (EIP-712) covers.
+    /// What typed data with a primary type (EIP-712, an authorisation's circuit) covers.
     typed_data: Option<audit::TypedDataSummary>,
 }
 
@@ -211,6 +212,14 @@ impl Trace<'_> {
             (Some(request), Some(MidnightTypedDataForm::GrantRequest)) => {
                 print_grant_request(self.wallet_name, request, result, json_output)
             }
+            (_, Some(MidnightTypedDataForm::Authorisation)) => print_authorisation(
+                self.wallet_name,
+                self.typed_data
+                    .as_ref()
+                    .and_then(audit::TypedDataSummary::scheme),
+                result,
+                json_output,
+            ),
             _ => print_result(result, json_output),
         }
     }
@@ -276,6 +285,44 @@ fn print_grant_request(
         println!("{:<13}{}", "fingerprint", fingerprint);
         println!("{:<13}in {} s", "expires", expires_in);
     }
+    Ok(())
+}
+
+/// An in-circuit authorisation, under either scheme: the 208-hex signature; with `--json` also its
+/// scheme, the key's public key (wire form) and the signature as the named fields the gated circuit
+/// takes.
+fn print_authorisation(
+    wallet_name: &str,
+    scheme: Option<&str>,
+    result: &ows_lib::SignResult,
+    json_output: bool,
+) -> Result<(), CliError> {
+    if !json_output {
+        println!("{}", result.signature);
+        return Ok(());
+    }
+    let scheme = scheme.ok_or_else(|| {
+        CliError::InvalidArgs("the signed authorisation names no known scheme".into())
+    })?;
+    let public_key = ows_lib::get_wallet(wallet_name, None)?
+        .key
+        .map(|key| key.public_key)
+        .unwrap_or_default();
+    let decode = |what: &str, text: &str| {
+        hex::decode(text).map_err(|e| CliError::InvalidArgs(format!("{what} is not hex: {e}")))
+    };
+    let fields = signature_fields(
+        scheme,
+        &decode("public key", &public_key)?,
+        &decode("signature", &result.signature)?,
+    )?;
+    let obj = serde_json::json!({
+        "signature": result.signature,
+        "scheme": scheme,
+        "public_key": public_key,
+        "fields": fields,
+    });
+    println!("{}", serde_json::to_string_pretty(&obj)?);
     Ok(())
 }
 
