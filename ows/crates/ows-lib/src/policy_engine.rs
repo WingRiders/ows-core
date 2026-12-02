@@ -1,7 +1,7 @@
 use ows_core::{Policy, PolicyContext, PolicyResult, PolicyRule};
 use std::io::Write as _;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Evaluate all policies against a context. AND semantics: short-circuits on
 /// first denial. Returns `PolicyResult::allowed()` if every policy passes.
@@ -139,6 +139,9 @@ fn evaluate_executable(
         }
     };
 
+    // The policy's time runs from here: reading its input is part of it.
+    let started = Instant::now();
+
     // A token in OWS_PASSPHRASE, together with the API key file, decrypts the key's copy of each
     // wallet secret. A policy decides on its input alone and needs no credential.
     let mut child = match Command::new(exe)
@@ -160,7 +163,7 @@ fn evaluate_executable(
         let _ = stdin.write_all(&stdin_bytes);
     }
 
-    let output = match wait_with_timeout(&mut child, timeout) {
+    let output = match wait_with_timeout(&mut child, started, timeout) {
         Ok(output) => output,
         Err(reason) => return PolicyResult::denied(policy_id, reason),
     };
@@ -196,11 +199,14 @@ fn evaluate_executable(
     }
 }
 
+/// Wait for `child` to exit and collect what it printed. All of it must be there within `timeout` of
+/// `started`: an answer found later is refused, also when the process has exited meanwhile.
 fn wait_with_timeout(
     child: &mut std::process::Child,
+    started: Instant,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let start = std::time::Instant::now();
+    let timed_out = || format!("executable timed out after {} ms", timeout.as_millis());
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => {
@@ -216,6 +222,9 @@ fn wait_with_timeout(
                     let _ = err.read_to_end(&mut stderr);
                 }
                 let status = child.wait().map_err(|e| e.to_string())?;
+                if started.elapsed() > timeout {
+                    return Err(timed_out());
+                }
                 return Ok(std::process::Output {
                     status,
                     stdout,
@@ -223,15 +232,16 @@ fn wait_with_timeout(
                 });
             }
             Ok(None) => {
-                if start.elapsed() > timeout {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "executable timed out after {} ms",
-                        timeout.as_millis()
-                    ));
+                    return Err(timed_out());
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                // The looks get closer together as the time runs out, so that an answer given just
+                // in time is not found, and refused, only after it.
+                let pause = (left / 2).clamp(Duration::from_millis(1), Duration::from_millis(50));
+                std::thread::sleep(pause);
             }
             Err(e) => return Err(format!("failed to wait on executable: {e}")),
         }
@@ -597,6 +607,57 @@ mod tests {
             Some("executable timed out after 200 ms")
         );
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    /// No timing decides this one: the process has exited before the first look, and its time was up
+    /// before that.
+    #[test]
+    fn an_answer_found_after_the_timeout_is_refused_though_the_process_has_exited() {
+        let started = Instant::now();
+        let mut child = Command::new("sh")
+            .args(["-c", "echo '{\"allow\": true}'"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            wait_with_timeout(&mut child, started, Duration::ZERO).unwrap_err(),
+            "executable timed out after 0 ms"
+        );
+    }
+
+    /// The input is larger than a pipe holds, so writing it waits for the policy to read it.
+    #[test]
+    fn the_timeout_covers_the_time_a_policy_takes_to_read_its_input() {
+        let (policy, _dir) = executable_policy(
+            "slow-reader",
+            "#!/bin/sh\nsleep 0.3\ncat >/dev/null\necho '{\"allow\": true}'\n",
+            Some(200),
+        );
+        let mut ctx = base_context();
+        ctx.transaction.as_mut().unwrap().raw_hex = "00".repeat(1 << 20);
+        let result = evaluate_policies(&[policy], &ctx);
+        assert!(!result.allow);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("executable timed out after 200 ms")
+        );
+    }
+
+    /// The policy itself exits at once; what it left running answers after the timeout.
+    #[test]
+    fn a_verdict_printed_after_the_timeout_by_a_process_the_policy_started_is_a_denial() {
+        let (policy, _dir) = executable_policy(
+            "background",
+            "#!/bin/sh\ncat >/dev/null\n(sleep 0.7; echo '{\"allow\": true}') &\nexit 0\n",
+            Some(500),
+        );
+        let result = evaluate_policies(&[policy], &base_context());
+        assert!(!result.allow);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("executable timed out after 500 ms")
+        );
     }
 
     #[test]

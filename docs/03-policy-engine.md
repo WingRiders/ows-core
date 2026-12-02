@@ -213,7 +213,7 @@ Policies are JSON files stored in `~/.ows/policies/`:
 | `rules` | array | no | Declarative rules (see above). Evaluated in-process. |
 | `executable` | string | no | Absolute path to a custom policy executable |
 | `config` | object | no | Static configuration passed to the executable via `PolicyContext.policy_config` |
-| `timeout_ms` | integer | no | How long the executable may run before the request is denied, in milliseconds (default `5000`) |
+| `timeout_ms` | integer | no | How long the executable has to answer before the request is denied, in milliseconds (default `5000`), from its start, reading its input included |
 | `action` | string | yes | Currently `"deny"` only. Denied policies block the request. |
 
 A policy MUST have at least one of `rules` or `executable`. If `executable` is set, it MUST point to an executable file when the policy is evaluated.
@@ -338,6 +338,7 @@ For custom executable policies only (declarative rules cannot fail in these ways
 | Executable exits with non-zero code | **Deny.** Treat as `{ "allow": false }`. |
 | Executable does not produce valid JSON on stdout | **Deny.** |
 | Executable does not exit within the policy's `timeout_ms` (default 5000 ms) | **Deny.** Kill the process. |
+| Executable answers after `timeout_ms`, even if it has exited by the time OWS looks | **Deny.** |
 | Executable not found or not executable | **Deny.** |
 | Unknown declarative rule type | **Deny.** Fail closed on unrecognized rules. |
 
