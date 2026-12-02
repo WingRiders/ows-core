@@ -18,6 +18,21 @@ pub struct EncryptedWallet {
     pub key_type: KeyType,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub metadata: serde_json::Value,
+    /// `false` for a wallet whose secret stays in this vault: export refuses it, and import never
+    /// writes a secret into it. This file is not its only place: each API key made for the wallet
+    /// keeps a copy in its own file, encrypted under that key's token, until the key is revoked. Set
+    /// when the wallet is created; nothing clears it. Absent from the file, and `true`, for every
+    /// other wallet.
+    #[serde(default = "exportable", skip_serializing_if = "is_exportable")]
+    pub exportable: bool,
+}
+
+fn exportable() -> bool {
+    true
+}
+
+fn is_exportable(exportable: &bool) -> bool {
+    *exportable
 }
 
 /// An account entry within an encrypted wallet file.
@@ -58,6 +73,16 @@ impl EncryptedWallet {
             crypto,
             key_type,
             metadata: serde_json::Value::Null,
+            exportable: true,
+        }
+    }
+
+    /// This wallet, marked so that its secret never leaves the vault (see
+    /// [`EncryptedWallet::exportable`]).
+    pub fn not_exportable(self) -> Self {
+        Self {
+            exportable: false,
+            ..self
         }
     }
 }
@@ -125,6 +150,20 @@ mod tests {
         ] {
             assert!(json.get(key).is_some(), "missing key: {key}");
         }
+    }
+
+    #[test]
+    fn a_wallet_is_exportable_unless_its_record_says_otherwise() {
+        let wallet = dummy_wallet();
+        assert!(wallet.exportable);
+        let json = serde_json::to_value(&wallet).unwrap();
+        assert!(json.get("exportable").is_none(), "{json}");
+
+        let kept = dummy_wallet().not_exportable();
+        let json = serde_json::to_value(&kept).unwrap();
+        assert_eq!(json["exportable"], false);
+        let read: EncryptedWallet = serde_json::from_value(json).unwrap();
+        assert!(!read.exportable);
     }
 
     #[test]

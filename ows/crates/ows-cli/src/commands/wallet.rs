@@ -114,13 +114,15 @@ pub fn export(wallet_name: &str) -> Result<(), CliError> {
         ));
     }
 
-    // Try empty passphrase first, then prompt if it fails
+    // Try empty passphrase first, then prompt if it does not decrypt. Any other refusal (a wallet
+    // that is not exportable) stands without asking for a passphrase.
     let mut exported = match ows_lib::export_wallet(wallet_name, None, None) {
         Ok(s) => s,
-        Err(_) => {
+        Err(ows_lib::OwsLibError::Crypto(_)) => {
             let passphrase = super::read_passphrase();
             ows_lib::export_wallet(wallet_name, Some(&passphrase), None)?
         }
+        Err(e) => return Err(e.into()),
     };
 
     let is_key_pair = exported.starts_with('{');

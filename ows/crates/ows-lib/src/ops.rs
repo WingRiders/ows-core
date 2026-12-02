@@ -346,6 +346,22 @@ pub fn create_wallet(
     Ok(wallet_to_info(&wallet))
 }
 
+/// What every import checks before it writes a wallet: the name is free, and above all it is not
+/// the name of a wallet that is not exportable, whose key no import may stand in for.
+fn check_import_name(name: &str, vault_path: Option<&Path>) -> Result<(), OwsLibError> {
+    let wallets = vault::list_encrypted_wallets(vault_path)?;
+    if let Some(kept) = wallets.iter().find(|w| w.name == name && !w.exportable) {
+        return Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is not exportable: no secret is imported into it",
+            kept.name
+        )));
+    }
+    if wallets.iter().any(|w| w.name == name) {
+        return Err(OwsLibError::WalletNameExists(name.to_string()));
+    }
+    Ok(())
+}
+
 /// Import a wallet from a mnemonic phrase. Derives addresses for all chains.
 pub fn import_wallet_mnemonic(
     name: &str,
@@ -357,9 +373,7 @@ pub fn import_wallet_mnemonic(
     let passphrase = passphrase.unwrap_or("");
     let index = index.unwrap_or(0);
 
-    if vault::wallet_name_exists(name, vault_path)? {
-        return Err(OwsLibError::WalletNameExists(name.to_string()));
-    }
+    check_import_name(name, vault_path)?;
 
     let mnemonic = Mnemonic::from_phrase(mnemonic_phrase)?;
     let accounts = derive_all_accounts(&mnemonic, index)?;
@@ -409,9 +423,7 @@ pub fn import_wallet_private_key(
 ) -> Result<WalletInfo, OwsLibError> {
     let passphrase = passphrase.unwrap_or("");
 
-    if vault::wallet_name_exists(name, vault_path)? {
-        return Err(OwsLibError::WalletNameExists(name.to_string()));
-    }
+    check_import_name(name, vault_path)?;
 
     let private_key = (!private_key_hex.is_empty())
         .then(|| decode_hex_key(private_key_hex))
@@ -514,6 +526,12 @@ pub fn export_wallet(
 ) -> Result<String, OwsLibError> {
     let passphrase = passphrase.unwrap_or("");
     let wallet = vault::load_wallet_by_name_or_id(name_or_id, vault_path)?;
+    if !wallet.exportable {
+        return Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is not exportable: its secret never leaves this vault",
+            wallet.name
+        )));
+    }
     let envelope: CryptoEnvelope = serde_json::from_value(wallet.crypto.clone())?;
     let secret = decrypt(&envelope, passphrase)?;
 
@@ -1818,6 +1836,76 @@ mod tests {
                 a1.chain_id
             );
         }
+    }
+
+    /// Mark a stored wallet as not exportable, as its creation would.
+    fn keep_in_vault(name: &str, vault: &Path) -> EncryptedWallet {
+        let kept = vault::load_wallet_by_name_or_id(name, Some(vault))
+            .unwrap()
+            .not_exportable();
+        vault::save_encrypted_wallet(&kept, Some(vault)).unwrap();
+        kept
+    }
+
+    #[test]
+    fn a_wallet_that_is_not_exportable_refuses_export_before_decrypting() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path();
+        create_wallet("kept", None, Some("pass"), Some(vault)).unwrap();
+        create_wallet("other", None, None, Some(vault)).unwrap();
+        keep_in_vault("kept", vault);
+
+        for passphrase in [Some("pass"), Some("wrong"), None] {
+            let err = export_wallet("kept", passphrase, Some(vault)).unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "wallet 'kept' is not exportable: its secret never leaves this vault"
+                ),
+                "{err}"
+            );
+        }
+        assert!(export_wallet("other", None, Some(vault)).is_ok());
+    }
+
+    #[test]
+    fn import_never_writes_into_a_wallet_that_is_not_exportable() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path();
+        create_wallet("kept", None, None, Some(vault)).unwrap();
+        let kept = keep_in_vault("kept", vault);
+        let phrase = generate_mnemonic(12).unwrap();
+
+        let attempts = [
+            import_wallet_mnemonic("kept", &phrase, None, None, Some(vault)).unwrap_err(),
+            import_wallet_private_key(
+                "kept",
+                TEST_PRIVKEY,
+                Some("evm"),
+                None,
+                Some(vault),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err(),
+        ];
+        for err in attempts {
+            assert!(
+                err.to_string()
+                    .contains("wallet 'kept' is not exportable: no secret is imported into it"),
+                "{err}"
+            );
+        }
+        let wallets = vault::list_encrypted_wallets(Some(vault)).unwrap();
+        assert_eq!(wallets.len(), 1);
+        assert_eq!(wallets[0].crypto, kept.crypto);
+
+        // Any other taken name is refused as before.
+        create_wallet("taken", None, None, Some(vault)).unwrap();
+        assert!(matches!(
+            import_wallet_mnemonic("taken", &phrase, None, None, Some(vault)),
+            Err(OwsLibError::WalletNameExists(_))
+        ));
     }
 
     #[test]
