@@ -8,6 +8,7 @@ import {
   generateMnemonic,
   deriveAddress,
   createWallet,
+  createKeyOnlyWallet,
   listWallets,
   getWallet,
   deleteWallet,
@@ -84,8 +85,73 @@ describe('@open-wallet-standard/core', () => {
       const result = signMessage('mn-node', 'midnight:preview', 'hello midnight', '', undefined, undefined, mnVault);
       assert.equal(result.signature.length, 192, 'midnight signature = pubkey(32)+sig(64) as hex');
       assert.equal(result.transaction, undefined, 'a message seals no transaction');
+      assert.equal(result.passedThrough, false, 'only a sponsored transaction is passed through');
+      assert.equal(result.signedData, undefined, 'a message is signed as given');
     } finally {
       rmSync(mnVault, { recursive: true, force: true });
+    }
+  });
+
+  it('creates a bound key-only JubJub wallet and returns the grant request its signature covers', () => {
+    // OWS completes a grant request before signing it (its key, times and nonce), so the
+    // signature is of no use without `signedData`, the bytes it covers. Isolated vault, so the
+    // shared-vault wallet counts stay as they are.
+    const vault = mkdtempSync(join(tmpdir(), 'ows-node-grant-'));
+    const account = '11'.repeat(32);
+    const bind = `midnight:stagenet:${account}`;
+    try {
+      const wallet = createKeyOnlyWallet('grant-key', 'jubjub', bind, undefined, vault);
+      assert.deepEqual(wallet.accounts, []);
+      assert.equal(wallet.key.curve, 'jubjub');
+      assert.match(wallet.key.publicKey, /^[0-9a-f]{128}$/);
+      assert.ok(wallet.key.fingerprint.length > 0);
+      assert.equal(wallet.key.bind, bind);
+      assert.deepEqual(getWallet('grant-key', vault).key, wallet.key);
+      // A key bound to nothing would sign nothing, so there is none without a binding.
+      assert.throws(() => createKeyOnlyWallet('unbound', 'jubjub', undefined, undefined, vault));
+      assert.throws(() => createKeyOnlyWallet('evm', 'jubjub', `eip155:1:0x${'ab'.repeat(20)}`, undefined, vault), /signs nothing with a key-only wallet/);
+      assert.throws(() => createKeyOnlyWallet('other', 'ed25519', bind, undefined, vault), /unknown key curve/);
+
+      const draft = {
+        chain: 'midnight:stagenet',
+        aud: 'https://authoriser.example',
+        client_id: 'self:treasury-agent',
+        account,
+        grants: [{
+          slot: 0,
+          scope: ['midnight:account:read', 'midnight:account:withdraw_shielded'],
+          bounds: {
+            color: '44'.repeat(32), per_call_cap: '500000', cap: '2000000',
+            max_coin_value: '2000000', expires_at: 1798200000,
+            recipient: { kind: 'zswap', value: '33'.repeat(32) },
+          },
+        }],
+        read_pk: '55'.repeat(32),
+      };
+      const signed = signTypedData('grant-key', 'midnight:stagenet', JSON.stringify(draft), undefined, undefined, vault);
+      assert.equal(signed.signature.length, 192);
+      assert.equal(signed.passedThrough, false);
+      const request = JSON.parse(Buffer.from(signed.signedData, 'base64url').toString('utf8'));
+      assert.equal(request.account, account);
+      assert.deepEqual(request.grantee, { scheme: 'schnorr_jubjub', pk: wallet.key.publicKey });
+      assert.equal(request.exp - request.iat, 600);
+      assert.match(request.nonce, /^[0-9a-f]{64}$/);
+
+      // A MIP-0013 authorisation is signed as given: nothing is completed, so nothing comes back
+      // beside the signature, which the caller splits into fields with the wallet's public key.
+      const auth = {
+        scheme: 'midnight:account:auth:v1',
+        account,
+        circuit: 'set_note',
+        args: [{ type: 'Uint<64>', value: '5' }],
+        witnesses: [{ type: 'Bytes<32>', value: '66'.repeat(32) }],
+        authNonce: '0',
+      };
+      const authorised = signTypedData('grant-key', 'midnight:stagenet', JSON.stringify(auth), undefined, undefined, vault);
+      assert.equal(authorised.signature.length, 208);
+      assert.equal(authorised.signedData, undefined);
+    } finally {
+      rmSync(vault, { recursive: true, force: true });
     }
   });
 
