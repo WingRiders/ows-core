@@ -1898,6 +1898,29 @@ policy's verdict, a denial with its reason.
   every derived path refused), `ows-lib/src/midnight_grant_tests.rs` and
   `ows-lib/src/midnight_auth_tests.rs` (owner and token, the policy input, denials and timeouts,
   other accounts and networks, unbound keys).
+- **End to end:** `e2e/midnight-authorisations.sh` (below).
+
+### End-to-end on stagenet
+
+`e2e/midnight-authorisations.sh` has OWS sign under both schemes and the contracts decide. A small
+dapp harness (`e2e/authorisations/`) deploys them, proves each call with OWS's signature and submits
+it. Part A gates a contract of our own (`contracts/gated.compact`) by MIP-0013; part B withdraws under
+an MIP-0033 grant on Passport's account contract. In each, the owner or a token signs a call that
+lands, and the rest are refused: by the token's policy (`e2e/authorisations/policy.py`, a test
+fixture), by OWS, or by the contract's circuit. The refusals include both ways to hide an amount by
+re-typing it: the policy catches it in `signed_bytes` for a circuit OWS does not know, and OWS catches
+it itself for a grant withdrawal.
+
+```sh
+WALLET=<funded wallet> PASSPORT=<checkout> AUTO=1 e2e/midnight-authorisations.sh   # midnight:stagenet
+```
+
+`WALLET` pays the DUST fees (or `SPONSOR_URL`, a service that does); the wallets, policy and tokens
+under test are made in a throwaway OWS home. `PASSPORT` is a checkout of
+`github.com/midnightntwrk/passport` at `579ac9c4` (`spec_version` 5) or `630e9331` (2): its account
+contract is Apache-2.0 and is compiled from there, not copied into this repository. Without `PASSPORT`
+only part A runs. Part B needs a proof server that proves ZKIR 3.1 (9.0.0-rc.8). The header of the
+script lists the rest (`PARTS`, `PROOF_SERVER_URL`, `OWS`, `RUN_DIR`).
 
 ## API keys (`ows key create`)
 

@@ -1,0 +1,50 @@
+pragma language_version 0.27;
+
+// The smallest contract that gates a circuit as MIP-0013 describes it (§4, §5): one JubJub key, one
+// auth_nonce, one gated circuit. OWS knows nothing of it: it signs from the request alone.
+//
+// The key is registered after the deploy, because the OWS wallet that holds it is bound to this
+// contract's address. The first register_key wins, which a test contract can live with.
+
+import CompactStandardLibrary;
+
+export ledger registered: Boolean;
+export ledger owner: JubjubPoint;
+export ledger auth_nonce: Uint<64>;
+export ledger note: Bytes<32>;
+export ledger amount: Uint<64>;
+
+// Stands for private state the gated circuit reads: the challenge covers what it returns.
+witness memo(): Bytes<32>;
+
+export circuit register_key(pk: JubjubPoint): [] {
+  assert(!registered, "key already registered");
+  assert(ecMul(pk, 8 as JubjubScalar) != ecMulGenerator(0 as JubjubScalar), "key has small order");
+  owner = disclose(pk);
+  registered = true;
+}
+
+// The circuit's own arguments, then the authorising material. The challenge is §5.1's
+// persistentHash of [DST, self, R, pk, ...args, ...witness values, auth_nonce, grind_nonce].
+export circuit set_note(
+  new_note: Bytes<32>,
+  new_amount: Uint<64>,
+  pk: JubjubPoint,
+  sig_r: JubjubPoint,
+  sig_s: Field,
+  grind_nonce: Uint<64>,
+): [] {
+  assert(registered && disclose(pk) == owner, "unknown key");
+  const dst = persistentHash<[Bytes<64>]>([pad(64, "midnight:account:auth:v1:set_note")]);
+  const challenge = persistentHash<[
+    Bytes<32>, ContractAddress, JubjubPoint, JubjubPoint, Bytes<32>, Uint<64>, Bytes<32>, Uint<64>, Uint<64>
+  ]>([dst, kernel.self(), sig_r, pk, new_note, new_amount, memo(), auth_nonce, grind_nonce]);
+  const c = challenge as Field;
+  assert(
+    ecMulGenerator(sig_s as JubjubScalar) == ecAdd(sig_r, ecMul(pk, c as JubjubScalar)),
+    "invalid signature"
+  );
+  auth_nonce = (auth_nonce + 1) as Uint<64>;
+  note = disclose(new_note);
+  amount = disclose(new_amount);
+}
