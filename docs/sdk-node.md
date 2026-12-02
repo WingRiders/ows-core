@@ -53,11 +53,24 @@ interface WalletInfo {
   name: string;
   accounts: AccountInfo[];
   createdAt: string;      // ISO 8601
+  key?: KeyOnlyInfo;      // A key-only wallet's key (it has no accounts)
+}
+
+interface KeyOnlyInfo {
+  curve: string;          // "jubjub"
+  publicKey: string;      // Wire form, hex (JubJub: x ‖ y, 128 digits)
+  fingerprint: string;    // Short fingerprint
+  bind?: string;          // "<chain>:<network>:<address>" the key was made for
+  signs: string[];        // Typed-data domains it signs, as their specs name them
+                          // (e.g. "midnight:account:grant:request:v1"); [] when none
 }
 
 interface SignResult {
   signature: string;      // Hex-encoded signature
   recoveryId?: number;    // EVM/Tron recovery ID (v value)
+  transaction?: string;   // Midnight: the signed, sealed transaction
+  passedThrough: boolean; // Midnight: a sponsored transaction handed back unsigned, nothing added
+  signedData?: string;    // The typed data as signed, when OWS completed it first (a Midnight grant request)
 }
 
 interface SendResult {
@@ -132,6 +145,26 @@ console.log(wallet.accounts);
 | `name` | `string` | &mdash; | Wallet name |
 | `passphrase` | `string` | `undefined` | Encryption passphrase |
 | `words` | `number` | `12` | Mnemonic word count |
+| `vaultPath` | `string` | `~/.ows` | Custom vault directory root |
+
+**Returns:** `WalletInfo`
+
+#### `createKeyOnlyWallet(name, curve, bind, passphrase?, vaultPath?)`
+
+Create a key-only wallet: one random key, no mnemonic and no accounts, never exportable. A Midnight grant key is a `jubjub` key bound to the account it serves; it signs only for that account and network (see `docs/midnight.md`).
+
+```javascript
+const wallet = createKeyOnlyWallet("grant-key", "jubjub", "midnight:preprod:<account address>");
+console.log(wallet.key.publicKey);   // 128 hex digits
+console.log(wallet.key.fingerprint);
+```
+
+| Param | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | `string` | &mdash; | Wallet name |
+| `curve` | `string` | &mdash; | `"jubjub"` |
+| `bind` | `string` | &mdash; | `<chain>:<network>:<address>` the key is made for |
+| `passphrase` | `string` | `undefined` | Encryption passphrase |
 | `vaultPath` | `string` | `~/.ows` | Custom vault directory root |
 
 **Returns:** `WalletInfo`
@@ -327,7 +360,7 @@ const signatureBase64 = Buffer.from(result.signature, "hex").toString("base64");
 
 #### `signTypedData(wallet, chain, typedDataJson, passphrase?, index?, vaultPath?, address?)`
 
-Sign EIP-712 typed structured data (EVM only).
+Sign typed structured data: EIP-712 on EVM chains, and on Midnight a grant request or an authorisation (MIP-0013, or a grant withdrawal under MIP-0033's grant scheme) with a bound key-only wallet (see `docs/midnight.md`). OWS completes a grant request before signing it, so the request the signature covers comes back in `result.signedData`.
 
 ```javascript
 const typedData = JSON.stringify({
@@ -354,8 +387,8 @@ console.log(result.recoveryId); // 27 or 28
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
 | `wallet` | `string` | &mdash; | Wallet name or ID |
-| `chain` | `string` | &mdash; | Must be an EVM chain |
-| `typedDataJson` | `string` | &mdash; | JSON string of EIP-712 typed data |
+| `chain` | `string` | &mdash; | An EVM or Midnight chain |
+| `typedDataJson` | `string` | &mdash; | JSON string of the typed data |
 | `passphrase` | `string` | `undefined` | Decryption passphrase |
 | `index` | `number` | `0` | Account index |
 | `vaultPath` | `string` | `~/.ows` | Custom vault directory root |

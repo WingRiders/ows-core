@@ -55,12 +55,20 @@ All functions return Python dicts. Wallet functions return:
         },
         # ... one per supported chain
     ],
+    "key": None,                      # A key-only wallet's key (it has no accounts):
+                                      # {"curve": "jubjub", "public_key": "...", "fingerprint": "...",
+                                      #  "bind": "<chain>:<network>:<address>" or None,
+                                      #  "signs": ["midnight:account:grant:request:v1", ...]}
 }
 
 # SignResult
 {
     "signature": "bea6b4ee...",       # Hex-encoded
     "recovery_id": 0,                 # EVM/Tron only (None for others)
+    "transaction": None,              # Midnight: the signed, sealed transaction
+    "passed_through": False,          # Midnight: a sponsored transaction handed back unsigned
+    "signed_data": None,              # The typed data as signed, when OWS completed it first
+                                      # (a Midnight grant request)
 }
 
 # SendResult
@@ -108,6 +116,15 @@ Create a new wallet. Derives addresses for the current auto-derived chain set.
 wallet = create_wallet("agent-treasury")
 for acct in wallet["accounts"]:
     print(f"{acct['chain_id']}: {acct['address']}")
+```
+
+#### `create_key_only_wallet(name, curve, bind, passphrase=None, vault_path_opt=None)`
+
+Create a key-only wallet: one random key, no mnemonic and no accounts, never exportable. A Midnight grant key is a `jubjub` key bound to the account it serves; it signs only for that account and network (see `docs/midnight.md`).
+
+```python
+wallet = create_key_only_wallet("grant-key", "jubjub", "midnight:preprod:<account address>")
+print(wallet["key"]["public_key"])   # 128 hex digits
 ```
 
 #### `list_wallets(vault_path=None)`
@@ -276,7 +293,7 @@ signature_b64 = base64.b64encode(bytes.fromhex(result["signature"])).decode()
 
 #### `sign_typed_data(wallet, chain, typed_data_json, passphrase=None, index=None, vault_path=None, address=None)`
 
-Sign EIP-712 typed structured data (EVM only).
+Sign typed structured data: EIP-712 on EVM chains, and on Midnight a grant request or an authorisation (MIP-0013, or a grant withdrawal under MIP-0033's grant scheme) with a bound key-only wallet (see `docs/midnight.md`). OWS completes a grant request before signing it, so the request the signature covers comes back in `result["signed_data"]`.
 
 ```python
 import json

@@ -83,6 +83,10 @@ pip install open-wallet-standard
 ows wallet create --name "my-wallet"
 ows wallet create --name "my-wallet" --words 24 --show-mnemonic
 
+# Create a key-only wallet: one JubJub key, no mnemonic and no accounts, never exported, bound to
+# the Midnight account contract it signs for
+ows wallet create --name "grant-key" --key jubjub --bind midnight:preview:<account>
+
 # Import from mnemonic (via stdin or OWS_MNEMONIC env)
 echo "goose puzzle decorate ..." | ows wallet import --name "imported" --mnemonic
 
@@ -111,8 +115,10 @@ The `--wallet` flag can also be set via `OWS_WALLET` env var. Use `--json` for s
 ows sign message --wallet "my-wallet" --chain evm --message "hello world"
 ows sign message --wallet "my-wallet" --chain solana --message "hello" --json
 
-# Sign a message with EIP-712 typed data (EVM only)
-ows sign message --wallet "my-wallet" --chain evm --message "" --typed-data '{"types":...}'
+# Sign typed data: EIP-712 inline on EVM chains; on Midnight, inline or from a file, a grant request
+# or an authorisation (with a key-only wallet bound to the account it names)
+ows sign message --wallet "my-wallet" --chain evm --typed-data '{"types":...}'
+ows sign message --wallet "grant-key" --chain midnight:preview --typed-data grant.json
 
 # Sign a raw transaction
 ows sign tx --wallet "my-wallet" --chain evm --tx "02f8..."
