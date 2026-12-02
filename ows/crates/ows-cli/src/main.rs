@@ -143,7 +143,12 @@ enum WalletCommands {
         new_name: String,
     },
     /// List all saved wallets
-    List,
+    List {
+        /// Output the wallets as JSON: each with its accounts, or a key-only wallet's key and the
+        /// typed-data domains it signs
+        #[arg(long)]
+        json: bool,
+    },
     /// Show vault path and supported chains
     Info,
 }
@@ -442,7 +447,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             WalletCommands::Rename { wallet, new_name } => {
                 commands::wallet::rename(&wallet, &new_name)
             }
-            WalletCommands::List => commands::wallet::list(),
+            WalletCommands::List { json } => commands::wallet::list(json),
             WalletCommands::Info => commands::info::run(),
         },
         Commands::Sign { subcommand } => match subcommand {

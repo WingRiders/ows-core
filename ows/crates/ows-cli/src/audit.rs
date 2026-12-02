@@ -835,6 +835,7 @@ mod tests {
             public_key: "ab".repeat(64),
             fingerprint: "abab abab … abab abab".into(),
             bind: None,
+            signs: Vec::new(),
         };
         assert_eq!(
             key_only_created_details("treasury-agent", &key),
@@ -1053,6 +1054,7 @@ mod tests {
             public_key: "ab".repeat(64),
             fingerprint: String::new(),
             bind: None,
+            signs: Vec::new(),
         };
         assert_eq!(
             fields(&key_only_created_details(forged, &key))[2],

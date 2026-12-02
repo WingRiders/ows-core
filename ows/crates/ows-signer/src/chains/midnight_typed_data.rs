@@ -20,7 +20,9 @@ use ows_core::policy::TypedDataContext;
 use ows_core::{KeyCurve, KeyOnlyKey, KeyType};
 use serde_json::{json, Value};
 
-use super::midnight_auth::{sign_authorisation, AuthScheme, AuthorisationRequest};
+use super::midnight_auth::{
+    sign_authorisation, AuthScheme, AuthorisationRequest, AUTH_SCHEME, GRANT_AUTH_SCHEME,
+};
 use super::midnight_jubjub::{
     check_grant_request_draft, json_error, JubjubKey, GRANT_REQUEST_DOMAIN, GRANT_REQUEST_TYPE,
 };
@@ -116,6 +118,21 @@ fn bound_authorisation(
         )));
     }
     Ok(request)
+}
+
+/// The domains the key `key` describes signs Midnight typed data under, as the MIPs name them: the
+/// grant request's (`midnight:account:grant:request:v1`, MIP-0033 §9.2), then the two authorisation
+/// schemes, to which each call appends its circuit: MIP-0033's grant withdrawals
+/// (`midnight:account:grant:auth:v1`) and MIP-0013's authorisations (`midnight:account:auth:v1`).
+/// None for a key that signs no Midnight typed data on `chain_id`: one that is not key-only JubJub,
+/// or not bound to an account there.
+pub(crate) fn typed_data_domains(chain_id: &str, key: &KeyType) -> Vec<String> {
+    if bound_key(chain_id, key).is_err() {
+        return Vec::new();
+    }
+    [GRANT_REQUEST_DOMAIN, GRANT_AUTH_SCHEME, AUTH_SCHEME]
+        .map(str::to_string)
+        .to_vec()
 }
 
 /// Check Midnight typed data for the key `key` describes and build its policy context. An

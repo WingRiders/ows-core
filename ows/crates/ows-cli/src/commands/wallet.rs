@@ -185,9 +185,13 @@ pub fn rename(wallet_name: &str, new_name: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-pub fn list() -> Result<(), CliError> {
+pub fn list(json_output: bool) -> Result<(), CliError> {
     let wallets = ows_lib::list_wallets(None)?;
 
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&wallets)?);
+        return Ok(());
+    }
     if wallets.is_empty() {
         println!("No wallets found.");
         return Ok(());
@@ -208,6 +212,9 @@ pub fn list() -> Result<(), CliError> {
             println!("  Fingerprint: {}", key.fingerprint);
             if let Some(bind) = &key.bind {
                 println!("  Bind: {bind}");
+            }
+            for domain in &key.signs {
+                println!("  Signs: {domain}");
             }
         }
         println!("Created: {}", w.created_at);

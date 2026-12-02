@@ -106,6 +106,12 @@ describe('@open-wallet-standard/core', () => {
       assert.match(wallet.key.publicKey, /^[0-9a-f]{128}$/);
       assert.ok(wallet.key.fingerprint.length > 0);
       assert.equal(wallet.key.bind, bind);
+      // What the key signs, as the MIPs name the domains: read before asking it to sign.
+      assert.deepEqual(wallet.key.signs, [
+        'midnight:account:grant:request:v1',
+        'midnight:account:grant:auth:v1',
+        'midnight:account:auth:v1',
+      ]);
       assert.deepEqual(getWallet('grant-key', vault).key, wallet.key);
       // A key bound to nothing would sign nothing, so there is none without a binding.
       assert.throws(() => createKeyOnlyWallet('unbound', 'jubjub', undefined, undefined, vault));

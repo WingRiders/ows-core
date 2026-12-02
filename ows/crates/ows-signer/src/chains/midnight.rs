@@ -1514,6 +1514,13 @@ impl ChainSigner for MidnightSigner {
         super::midnight_typed_data::check_binding(chain.chain_id, key)
     }
 
+    /// A key-only JubJub key bound to an account on `chain` signs the grant request and
+    /// authorisations under the two schemes: see
+    /// [`super::midnight_typed_data::typed_data_domains`].
+    fn typed_data_domains(&self, chain: &ows_core::Chain, key: &ows_core::KeyType) -> Vec<String> {
+        super::midnight_typed_data::typed_data_domains(chain.chain_id, key)
+    }
+
     fn sign_typed_data(
         &self,
         key: &ows_core::KeyType,

@@ -206,6 +206,16 @@ pub trait ChainSigner: Send + Sync {
         )))
     }
 
+    /// The domains this chain signs typed data under with the key `key` describes, named as the
+    /// specifications that define them name them, so a consumer can read what a wallet signs
+    /// before asking it to. `chain` is the chain the key is bound to. Readable without the secret.
+    ///
+    /// The default is none: a chain that names no fixed typed-data domains for such a key.
+    fn typed_data_domains(&self, chain: &Chain, key: &KeyType) -> Vec<String> {
+        let _ = (chain, key);
+        Vec::new()
+    }
+
     /// Whether [`ChainSigner::make_transaction_context`] needs an RPC URL to do its work.
     /// True for chains that resolve state the transaction only references (Cardano's input
     /// UTxOs); callers resolve the chain's configured endpoint before the policy pass when

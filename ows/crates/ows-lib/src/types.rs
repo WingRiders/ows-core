@@ -37,6 +37,11 @@ pub struct KeyOnlyInfo {
     /// The `<chain>:<network>:<address>` the key was made for, as given when it was created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+    /// The domains the key signs typed data under, as the specifications that define them name
+    /// them (a bound Midnight JubJub key: `midnight:account:grant:request:v1`, …), as its bound
+    /// chain's signer reports them. Empty when it signs none, as an unbound key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signs: Vec<String>,
 }
 
 /// Result from a signing operation.

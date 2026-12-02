@@ -520,6 +520,8 @@ fn wallet_info_to_dict_inner<'py>(
             key_dict.set_item("public_key", &k.public_key)?;
             key_dict.set_item("fingerprint", &k.fingerprint)?;
             key_dict.set_item("bind", k.bind.as_deref())?;
+            // The domains the key signs typed data under, as their specifications name them.
+            key_dict.set_item("signs", &k.signs)?;
             Some(key_dict)
         }
         None => None,

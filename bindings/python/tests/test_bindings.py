@@ -152,6 +152,12 @@ def test_key_only_wallet_signs_a_grant_request_and_returns_what_it_signed(vault_
     assert len(key["public_key"]) == 128
     assert key["fingerprint"]
     assert key["bind"] == bind
+    # What the key signs, as the MIPs name the domains: read before asking it to sign.
+    assert key["signs"] == [
+        "midnight:account:grant:request:v1",
+        "midnight:account:grant:auth:v1",
+        "midnight:account:auth:v1",
+    ]
     assert ows.get_wallet("grant-key", vault_path_opt=vault_dir)["key"] == key
     # A key bound to nothing would sign nothing, so there is none without a binding.
     with pytest.raises(TypeError):

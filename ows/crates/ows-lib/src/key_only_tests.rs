@@ -162,6 +162,40 @@ fn a_bound_key_keeps_its_binding_as_given_and_lists_it() {
     assert!(!stored.exportable);
 }
 
+/// A bound key's listing names the domains it signs, as its chain's signer reports them, so a
+/// consumer reads what the wallet signs before asking; nothing about them is stored.
+#[test]
+fn a_bound_key_lists_the_domains_it_signs_and_an_unbound_one_none() {
+    let dir = tempfile::tempdir().unwrap();
+    create_bound(dir.path(), "treasury-agent", BIND);
+    store_unbound(dir.path(), "unbound");
+    let signs = |name: &str| {
+        ops::get_wallet(name, Some(dir.path()))
+            .unwrap()
+            .key
+            .unwrap()
+            .signs
+    };
+    assert_eq!(
+        signs("treasury-agent"),
+        [
+            "midnight:account:grant:request:v1",
+            "midnight:account:grant:auth:v1",
+            "midnight:account:auth:v1",
+        ]
+    );
+    assert!(signs("unbound").is_empty());
+    let listed = ops::list_wallets(Some(dir.path())).unwrap();
+    assert!(listed
+        .iter()
+        .any(|w| w.key.as_ref().unwrap().signs.len() == 3));
+    let stored = std::fs::read_dir(vault::wallets_dir(Some(dir.path())).unwrap())
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(!stored.contains("signs"), "the domains are not stored");
+}
+
 #[test]
 fn a_binding_that_is_not_chain_network_address_is_refused_before_anything_is_stored() {
     let dir = tempfile::tempdir().unwrap();

@@ -37,6 +37,33 @@ fn refusal(key: &KeyType, json: &str) -> String {
         .to_string()
 }
 
+/// A key lists the domains it signs exactly when it signs anything at all: a key-only JubJub key
+/// bound to an account on the chain, and then the grant request's domain and the two authorisation
+/// schemes, as the MIPs name them.
+#[test]
+fn a_bound_jubjub_key_lists_the_domains_it_signs_and_any_other_key_none() {
+    let (_, pk) = key_pair();
+    assert_eq!(
+        typed_data_domains(CHAIN, &bound(&pk)),
+        [
+            "midnight:account:grant:request:v1",
+            "midnight:account:grant:auth:v1",
+            "midnight:account:auth:v1",
+        ]
+    );
+    let elsewhere = key_only(&pk, Some(&format!("midnight:preview:{ACCOUNT}")));
+    let short = key_only(&pk, Some(&format!("{CHAIN}:abcd")));
+    for key in [
+        KeyType::Mnemonic,
+        KeyType::PrivateKey,
+        key_only(&pk, None),
+        elsewhere,
+        short,
+    ] {
+        assert!(typed_data_domains(CHAIN, &key).is_empty(), "{key:?}");
+    }
+}
+
 #[test]
 fn only_a_bound_key_only_jubjub_wallet_signs_midnight_typed_data() {
     let (_, pk) = key_pair();

@@ -40,10 +40,25 @@ fn wallet_to_info(w: &EncryptedWallet) -> WalletInfo {
                 fingerprint: ows_signer::key_only::fingerprint(key.curve, &key.public_key)
                     .unwrap_or_default(),
                 bind: key.bind.clone(),
+                signs: signing_domains(&w.key_type, key),
             }),
             KeyType::Mnemonic | KeyType::PrivateKey => None,
         },
     }
+}
+
+/// The domains a key-only wallet's key signs typed data under, as the signer of the chain it is
+/// bound to names them; none for a key bound to nothing or to a chain OWS has no signer for.
+fn signing_domains(key_type: &KeyType, key: &KeyOnlyKey) -> Vec<String> {
+    let Some((chain, _)) = key.bound_to() else {
+        return Vec::new();
+    };
+    let Ok(chain) = parse_chain(chain) else {
+        return Vec::new();
+    };
+    signer_for_chain(&chain)
+        .map(|signer| signer.typed_data_domains(&chain, key_type))
+        .unwrap_or_default()
 }
 
 /// Check a key-only wallet's binding as the signer of the chain it names checks it on every request.

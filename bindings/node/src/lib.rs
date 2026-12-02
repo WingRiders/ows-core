@@ -29,6 +29,10 @@ pub struct KeyOnlyInfo {
     pub fingerprint: String,
     /// The `<chain>:<network>:<address>` the key was made for, as given when it was created.
     pub bind: Option<String>,
+    /// The domains the key signs typed data under, as the specifications that define them name
+    /// them (a bound Midnight key: `midnight:account:grant:request:v1`, …); empty when it signs
+    /// none.
+    pub signs: Vec<String>,
 }
 
 /// Wallet information returned by create/import/list/get operations.
@@ -62,6 +66,7 @@ impl From<ows_lib::WalletInfo> for WalletInfo {
                 public_key: k.public_key,
                 fingerprint: k.fingerprint,
                 bind: k.bind,
+                signs: k.signs,
             }),
         }
     }
