@@ -55,6 +55,13 @@ Create a policy JSON file and register it:
       "contracts": ["0x000000000022D473030F116dDEE9F6B43aC78BA3"]
     }
 
+### Typed-data domain restriction
+
+    {
+      "type": "allowed_typed_data_domains",
+      "domains": ["midnight:account:auth:v1:set_note"]
+    }
+
 ## 3. Multiple Policies on One Key
 
 All attached policies must allow (AND semantics):
@@ -142,7 +149,7 @@ The policy engine fails closed. Any failure results in denial:
 | Executable not found | Deny |
 | Executable exits non-zero | Deny |
 | Executable returns invalid JSON | Deny |
-| Executable times out (5s) | Deny |
+| Executable times out (`timeout_ms`, default 5000 ms) | Deny |
 | Unknown declarative rule type | Deny |
 
 ## 8. Managing Policies via CLI

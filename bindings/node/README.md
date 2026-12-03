@@ -55,6 +55,7 @@ ows sign tx --wallet agent-treasury --chain evm --tx "deadbeef..."
 | Function | Description |
 |----------|-------------|
 | `createWallet(name, passphrase?, words?, vaultPath?)` | Create a new wallet with addresses for the current auto-derived chain set |
+| `createKeyOnlyWallet(name, curve, bind, passphrase?, vaultPath?, scheme?)` | Create a wallet holding one key on `curve` (`jubjub`) bound to what it is made for and to one signing `scheme`: no mnemonic, no accounts, never exported |
 | `importWalletMnemonic(name, mnemonic, passphrase?, index?, vaultPath?)` | Import a wallet from a BIP-39 mnemonic |
 | `importWalletPrivateKey(name, privateKeyHex, passphrase?, vaultPath?, chain?, secp256k1Key?, ed25519Key?, ed25519Bip32Key?)` | Import a wallet from a private key |
 | `listWallets(vaultPath?)` | List all wallets in the vault |
@@ -63,7 +64,7 @@ ows sign tx --wallet agent-treasury --chain evm --tx "deadbeef..."
 | `exportWallet(nameOrId, passphrase?, vaultPath?)` | Export a wallet's mnemonic or keys |
 | `renameWallet(nameOrId, newName, vaultPath?)` | Rename a wallet |
 | `signMessage(wallet, chain, message, passphrase?, encoding?, index?, vaultPath?, address?)` | Sign a message with chain-specific formatting |
-| `signTypedData(wallet, chain, typedDataJson, passphrase?, index?, vaultPath?, address?)` | Sign EIP-712 typed data (EVM only) |
+| `signTypedData(wallet, chain, typedDataJson, passphrase?, index?, vaultPath?, address?)` | Sign typed data in the chain's form: EIP-712 on EVM chains, a grant request or an authorisation on Midnight (with a bound key-only wallet) |
 | `signNep413Message(wallet, chain, message, nonceHex, recipient, callbackUrl?, passphrase?, index?, vaultPath?)` | Sign a NEAR NEP-413 off-chain message |
 | `signTransaction(wallet, chain, txHex, passphrase?, index?, vaultPath?)` | Sign a raw transaction |
 | `signAndSend(wallet, chain, txHex, passphrase?, index?, rpcUrl?, vaultPath?)` | Sign and broadcast a transaction |

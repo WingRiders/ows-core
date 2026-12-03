@@ -20,6 +20,11 @@ pub enum PolicyRule {
     /// Deny typed data signing if `domain.verifyingContract` is not in the allowlist.
     /// Passes through for non-typed-data signing operations.
     AllowedTypedDataContracts { contracts: Vec<String> },
+
+    /// Deny typed data signing if the typed data's domain name is not in the list, compared exactly.
+    /// Passes through for non-typed-data signing operations. Where a chain's signer cannot check what
+    /// a request's values mean, a token signs it only when one of its policies lists its domain here.
+    AllowedTypedDataDomains { domains: Vec<String> },
 }
 
 /// A stored policy definition.
@@ -36,7 +41,22 @@ pub struct Policy {
     /// Opaque configuration passed to the executable (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
+    /// How long the executable may run, in milliseconds, before the request is denied
+    /// ([`DEFAULT_POLICY_TIMEOUT_MS`] when absent). An executable that reads a slow node may need
+    /// more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     pub action: PolicyAction,
+}
+
+/// How long an executable policy may run when its policy sets no `timeout_ms`.
+pub const DEFAULT_POLICY_TIMEOUT_MS: u64 = 5_000;
+
+impl Policy {
+    /// The executable's time limit: `timeout_ms`, or [`DEFAULT_POLICY_TIMEOUT_MS`].
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(DEFAULT_POLICY_TIMEOUT_MS))
+    }
 }
 
 /// Which operation a [`PolicyContext`] was built for. Always present in the serialized
@@ -72,7 +92,8 @@ pub struct PolicyContext {
     pub transaction: Option<TransactionContext>,
     pub spending: SpendingContext,
     pub timestamp: String,
-    /// EIP-712 typed data context (only present for `sign_typed_data` calls).
+    /// Typed data context, as the chain's signer describes it (only present for `sign_typed_data`
+    /// calls).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typed_data: Option<TypedDataContext>,
 }
@@ -112,7 +133,8 @@ pub struct SpendingContext {
     pub date: String,
 }
 
-/// EIP-712 typed data context for policy evaluation.
+/// Typed data context for policy evaluation, built by the chain's signer from its typed-data form
+/// (EIP-712 on EVM chains).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedDataContext {
     /// The `domain.verifyingContract` address (if present in the EIP-712 domain).
@@ -131,6 +153,11 @@ pub struct TypedDataContext {
     pub domain_version: Option<String>,
     /// The full typed data JSON for executable policies to inspect.
     pub raw_json: String,
+    /// Chain-specific extra context as opaque JSON, filled by the chain's signer when its
+    /// typed-data form has detail the fields above cannot carry, as
+    /// [`TransactionContext::chain_extra`] is for transactions; absent otherwise (EIP-712).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_extra: Option<serde_json::Value>,
 }
 
 /// Result of policy evaluation.
@@ -209,6 +236,7 @@ mod tests {
             ],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
 
@@ -232,8 +260,31 @@ mod tests {
             "action": "deny"
         }"#;
         let policy: Policy = serde_json::from_str(json).unwrap();
+        assert_eq!(policy.timeout(), std::time::Duration::from_secs(5));
+        assert!(!serde_json::to_string(&policy)
+            .unwrap()
+            .contains("timeout_ms"));
         assert_eq!(policy.executable.unwrap(), "/usr/local/bin/simulate-tx");
         assert!(policy.config.is_some());
+    }
+
+    #[test]
+    fn test_policy_with_its_own_timeout() {
+        let json = r#"{
+            "id": "slow-node",
+            "name": "Slow node",
+            "version": 1,
+            "created_at": "2026-11-24T10:00:00Z",
+            "rules": [],
+            "executable": "/usr/local/bin/check",
+            "timeout_ms": 12000,
+            "action": "deny"
+        }"#;
+        let policy: Policy = serde_json::from_str(json).unwrap();
+        assert_eq!(policy.timeout_ms, Some(12_000));
+        assert_eq!(policy.timeout(), std::time::Duration::from_secs(12));
+        let round_trip: serde_json::Value = serde_json::to_value(&policy).unwrap();
+        assert_eq!(round_trip["timeout_ms"], 12_000);
     }
 
     #[test]
@@ -320,6 +371,7 @@ mod tests {
             domain_version: Some("1".into()),
             raw_json: r#"{"types":{},"primaryType":"PermitSingle","domain":{},"message":{}}"#
                 .into(),
+            chain_extra: None,
         };
 
         let json = serde_json::to_string(&ctx).unwrap();
@@ -341,6 +393,7 @@ mod tests {
             domain_name: None,
             domain_version: None,
             raw_json: "{}".into(),
+            chain_extra: None,
         };
 
         let json = serde_json::to_string(&ctx).unwrap();
@@ -348,6 +401,29 @@ mod tests {
         assert!(!json.contains("domain_chain_id"));
         assert!(!json.contains("domain_name"));
         assert!(!json.contains("domain_version"));
+        assert!(!json.contains("chain_extra"));
+    }
+
+    #[test]
+    fn test_typed_data_context_chain_extra_is_opaque_json() {
+        let ctx = TypedDataContext {
+            verifying_contract: None,
+            domain_chain_id: None,
+            primary_type: "Order".into(),
+            domain_name: None,
+            domain_version: None,
+            raw_json: "{}".into(),
+            chain_extra: Some(serde_json::json!({"fields": {"amount": "300000"}, "n": [1, 2]})),
+        };
+        let json = serde_json::to_value(&ctx).unwrap();
+        assert_eq!(json["chain_extra"]["fields"]["amount"], "300000");
+        let back: TypedDataContext = serde_json::from_value(json).unwrap();
+        assert_eq!(back, ctx);
+
+        // A context written before the field existed still reads.
+        let older: TypedDataContext =
+            serde_json::from_str(r#"{"primary_type":"Mail","raw_json":"{}"}"#).unwrap();
+        assert_eq!(older.chain_extra, None);
     }
 
     #[test]
@@ -364,6 +440,22 @@ mod tests {
 
         let deserialized: PolicyRule = serde_json::from_value(json).unwrap();
         assert_eq!(deserialized, rule);
+    }
+
+    #[test]
+    fn test_policy_rule_serde_allowed_typed_data_domains() {
+        let rule = PolicyRule::AllowedTypedDataDomains {
+            domains: vec!["midnight:account:auth:v1:set_note".into()],
+        };
+        let json = serde_json::to_value(&rule).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "allowed_typed_data_domains",
+                "domains": ["midnight:account:auth:v1:set_note"]
+            })
+        );
+        assert_eq!(serde_json::from_value::<PolicyRule>(json).unwrap(), rule);
     }
 
     #[test]

@@ -85,6 +85,25 @@ enum WalletCommands {
         /// Display the generated mnemonic (DANGEROUS — only for backup)
         #[arg(long)]
         show_mnemonic: bool,
+        /// Create a key-only wallet instead: one fresh key on this curve (jubjub), with no
+        /// mnemonic and no accounts. Its key is never exported
+        #[arg(
+            long,
+            value_name = "CURVE",
+            requires = "bind",
+            conflicts_with_all = ["words", "show_mnemonic"]
+        )]
+        key: Option<ows_core::KeyCurve>,
+        /// With --key, which needs it: bind the key to what it is made for, <chain>:<network>:<address> (CAIP-10),
+        /// e.g. midnight:stagenet:<account>. Stored as given; the chain's signer refuses anything
+        /// else
+        #[arg(long, value_name = "CHAIN:NETWORK:ADDRESS", requires = "key")]
+        bind: Option<String>,
+        /// With --key: the one signing scheme the key is made for, which never changes. On Midnight
+        /// midnight:account:grant:auth:v1 (MIP-0033 grants, the default) or midnight:account:auth:v1
+        /// (a contract that gates its circuits by MIP-0013)
+        #[arg(long, value_name = "SCHEME", requires = "key")]
+        scheme: Option<String>,
     },
     /// Import an existing wallet from a mnemonic or private key
     Import {
@@ -129,7 +148,12 @@ enum WalletCommands {
         new_name: String,
     },
     /// List all saved wallets
-    List,
+    List {
+        /// Output the wallets as JSON: each with its accounts, or a key-only wallet's key and the
+        /// typed-data domains it signs
+        #[arg(long)]
+        json: bool,
+    },
     /// Show vault path and supported chains
     Info,
 }
@@ -144,13 +168,16 @@ enum SignCommands {
         /// Wallet name or ID (uses stored encrypted mnemonic)
         #[arg(long, env = "OWS_WALLET")]
         wallet: String,
-        /// Message to sign
-        #[arg(long)]
-        message: String,
+        /// Message to sign (not needed with --typed-data, which is signed instead)
+        #[arg(long, required_unless_present = "typed_data")]
+        message: Option<String>,
         /// Message encoding: "utf8" or "hex"
         #[arg(long, default_value = "utf8")]
         encoding: String,
-        /// EIP-712 typed data JSON (EVM only)
+        /// Typed data JSON: EIP-712, inline, on EVM chains; on Midnight, inline or a path to a file
+        /// holding it (a value not starting with `{` is a path), a MIP-0033 grant request draft, or
+        /// an authorisation request under MIP-0013's scheme or MIP-0033's grant scheme (a
+        /// withdrawal), signed by a bound key-only JubJub wallet
         #[arg(long)]
         typed_data: Option<String>,
         /// Account index (default: 0, or the wallet's stored account on Midnight)
@@ -405,7 +432,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 name,
                 words,
                 show_mnemonic,
-            } => commands::wallet::create(&name, words, show_mnemonic),
+                key,
+                bind,
+                scheme,
+            } => match key.zip(bind) {
+                Some((curve, bind)) => {
+                    commands::wallet::create_key_only(&name, curve, &bind, scheme.as_deref())
+                }
+                None => commands::wallet::create(&name, words, show_mnemonic),
+            },
             WalletCommands::Import {
                 name,
                 mnemonic,
@@ -420,7 +455,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             WalletCommands::Rename { wallet, new_name } => {
                 commands::wallet::rename(&wallet, &new_name)
             }
-            WalletCommands::List => commands::wallet::list(),
+            WalletCommands::List { json } => commands::wallet::list(json),
             WalletCommands::Info => commands::info::run(),
         },
         Commands::Sign { subcommand } => match subcommand {
@@ -436,7 +471,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             } => commands::sign_message::run(
                 &chain,
                 &wallet,
-                &message,
+                message.as_deref().unwrap_or_default(),
                 &encoding,
                 typed_data.as_deref(),
                 index,
@@ -517,5 +552,28 @@ fn run(cli: Cli) -> Result<(), CliError> {
         },
         Commands::Update { force } => commands::update::run(force),
         Commands::Uninstall { purge } => commands::uninstall::run(purge),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key bound to nothing signs nothing and cannot be bound later, so the command asks for both.
+    #[test]
+    fn a_key_only_wallet_is_created_with_its_key_and_its_binding_or_not_at_all() {
+        let create = |args: &[&str]| {
+            let command = ["ows", "wallet", "create", "--name", "k"];
+            Cli::try_parse_from(command.iter().chain(args)).map(|_| ())
+        };
+        let bind = "midnight:stagenet:1111";
+        assert!(create(&["--key", "jubjub", "--bind", bind]).is_ok());
+        assert!(create(&[]).is_ok());
+        let unbound = create(&["--key", "jubjub"]).unwrap_err().to_string();
+        assert!(unbound.contains("--bind"), "{unbound}");
+        assert!(create(&["--bind", bind]).is_err());
+        let scheme = ["--scheme", "midnight:account:auth:v1"];
+        assert!(create(&[&["--key", "jubjub", "--bind", bind][..], &scheme].concat()).is_ok());
+        assert!(create(&scheme).is_err());
     }
 }

@@ -3,8 +3,8 @@ use std::process::Command;
 use zeroize::Zeroizing;
 
 use ows_core::{
-    universal_wallet_chains, ChainType, Config, EncryptedWallet, KeyType, WalletAccount,
-    UNIVERSAL_WALLET_ACCOUNT_COUNT,
+    universal_wallet_chains, ChainType, Config, EncryptedWallet, KeyCurve, KeyOnlyKey, KeyType,
+    WalletAccount, UNIVERSAL_WALLET_ACCOUNT_COUNT,
 };
 use ows_signer::chains::MidnightSigner;
 use ows_signer::{
@@ -13,7 +13,7 @@ use ows_signer::{
 };
 
 use crate::error::OwsLibError;
-use crate::types::{AccountInfo, SendResult, SignResult, WalletInfo};
+use crate::types::{AccountInfo, KeyOnlyInfo, SendResult, SignResult, WalletInfo};
 use crate::vault;
 
 /// Convert an EncryptedWallet to the binding-friendly WalletInfo.
@@ -31,6 +31,73 @@ fn wallet_to_info(w: &EncryptedWallet) -> WalletInfo {
             })
             .collect(),
         created_at: w.created_at.clone(),
+        key: match &w.key_type {
+            KeyType::KeyOnly(key) => Some(KeyOnlyInfo {
+                curve: key.curve,
+                public_key: key.public_key.clone(),
+                // A record OWS wrote always has a well-formed key; one that does not shows no
+                // fingerprint rather than hiding the wallet from the listing.
+                fingerprint: ows_signer::key_only::fingerprint(key.curve, &key.public_key)
+                    .unwrap_or_default(),
+                bind: key.bind.clone(),
+                signs: signing_domains(&w.key_type, key),
+            }),
+            KeyType::Mnemonic | KeyType::PrivateKey => None,
+        },
+    }
+}
+
+/// The domains a key-only wallet's key signs typed data under, as the signer of the chain it is
+/// bound to names them; none for a key bound to nothing or to a chain OWS has no signer for.
+fn signing_domains(key_type: &KeyType, key: &KeyOnlyKey) -> Vec<String> {
+    let Some((chain, _)) = key.bound_to() else {
+        return Vec::new();
+    };
+    let Ok(chain) = parse_chain(chain) else {
+        return Vec::new();
+    };
+    signer_for_chain(&chain)
+        .map(|signer| signer.typed_data_domains(&chain, key_type))
+        .unwrap_or_default()
+}
+
+/// Check a key-only wallet's binding as the signer of the chain it names checks it on every request.
+fn check_binding(key_type: &KeyType) -> Result<(), OwsLibError> {
+    let KeyType::KeyOnly(key) = key_type else {
+        return Ok(());
+    };
+    if let Some((chain, _)) = key.bound_to() {
+        let chain = parse_chain(chain)?;
+        signer_for_chain(&chain)?.check_binding(&chain, key_type)?;
+    }
+    Ok(())
+}
+
+/// A key-only wallet has no accounts, so neither an index nor an address selects anything in it.
+pub(crate) fn refuse_account_selectors(
+    wallet: &EncryptedWallet,
+    index: Option<u32>,
+    address: Option<&str>,
+) -> Result<(), OwsLibError> {
+    if matches!(wallet.key_type, KeyType::KeyOnly(_)) && (index.is_some() || address.is_some()) {
+        return Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is key-only and has no accounts: an index or address selects nothing in it",
+            wallet.name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a key-only wallet on a path that needs a key derived per chain, or accounts: such a
+/// wallet holds one key and nothing derived, and its key signs only what its own signer takes.
+pub(crate) fn refuse_key_only(wallet: &EncryptedWallet) -> Result<(), OwsLibError> {
+    match &wallet.key_type {
+        KeyType::KeyOnly(key) => Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' holds a single {} key and no accounts: it signs no messages, hashes or \
+             transactions",
+            wallet.name, key.curve
+        ))),
+        KeyType::Mnemonic | KeyType::PrivateKey => Ok(()),
     }
 }
 
@@ -270,6 +337,10 @@ pub(crate) fn secret_to_signing_key(
 
             Ok(SecretBytes::from_slice(key))
         }
+        KeyType::KeyOnly(key) => Err(OwsLibError::InvalidInput(format!(
+            "a key-only wallet holds a single {} key, from which no {chain_type} key is derived",
+            key.curve
+        ))),
     }
 }
 
@@ -346,6 +417,66 @@ pub fn create_wallet(
     Ok(wallet_to_info(&wallet))
 }
 
+/// Create a key-only wallet: one key on `curve`, drawn in the vault from OS randomness, with no
+/// mnemonic and no accounts, so it stays out of the per-chain derivation every other wallet gets.
+/// The wallet is created not exportable: no call returns its key, though an API key made for it holds
+/// a copy encrypted under its token. `bind`, a `<chain>:<network>:<address>` the key is made for, is
+/// stored with it as given, for the chain's signer to hold the key to; one that signer would refuse to
+/// sign for is refused here. There is no key without one: nothing signs with an unbound key, and a
+/// binding is never added later. `scheme`, the one signing scheme the key is made for, is stored and
+/// checked in the same way, and never changes; a key made without one signs under its chain's default.
+/// Its public key, fingerprint and binding are listed with it, and the domains it signs.
+pub fn create_key_only_wallet(
+    name: &str,
+    curve: KeyCurve,
+    bind: &str,
+    scheme: Option<&str>,
+    passphrase: Option<&str>,
+    vault_path: Option<&Path>,
+) -> Result<WalletInfo, OwsLibError> {
+    let passphrase = passphrase.unwrap_or("");
+    KeyOnlyKey::check_bind(bind).map_err(OwsLibError::InvalidInput)?;
+    if vault::wallet_name_exists(name, vault_path)? {
+        return Err(OwsLibError::WalletNameExists(name.to_string()));
+    }
+
+    let key = ows_signer::key_only::generate(curve)?;
+    let key_type = KeyType::KeyOnly(KeyOnlyKey {
+        curve,
+        public_key: key.public_key,
+        bind: Some(bind.to_string()),
+        scheme: scheme.map(str::to_string),
+    });
+    check_binding(&key_type)?;
+    let crypto_json = serde_json::to_value(encrypt(key.secret.expose(), passphrase)?)?;
+    let wallet = EncryptedWallet::new(
+        uuid::Uuid::new_v4().to_string(),
+        name.to_string(),
+        Vec::new(),
+        crypto_json,
+        key_type,
+    )
+    .not_exportable();
+    vault::save_encrypted_wallet(&wallet, vault_path)?;
+    Ok(wallet_to_info(&wallet))
+}
+
+/// What every import checks before it writes a wallet: the name is free, and above all it is not
+/// the name of a wallet that is not exportable, whose key no import may stand in for.
+fn check_import_name(name: &str, vault_path: Option<&Path>) -> Result<(), OwsLibError> {
+    let wallets = vault::list_encrypted_wallets(vault_path)?;
+    if let Some(kept) = wallets.iter().find(|w| w.name == name && !w.exportable) {
+        return Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is not exportable: no secret is imported into it",
+            kept.name
+        )));
+    }
+    if wallets.iter().any(|w| w.name == name) {
+        return Err(OwsLibError::WalletNameExists(name.to_string()));
+    }
+    Ok(())
+}
+
 /// Import a wallet from a mnemonic phrase. Derives addresses for all chains.
 pub fn import_wallet_mnemonic(
     name: &str,
@@ -357,9 +488,7 @@ pub fn import_wallet_mnemonic(
     let passphrase = passphrase.unwrap_or("");
     let index = index.unwrap_or(0);
 
-    if vault::wallet_name_exists(name, vault_path)? {
-        return Err(OwsLibError::WalletNameExists(name.to_string()));
-    }
+    check_import_name(name, vault_path)?;
 
     let mnemonic = Mnemonic::from_phrase(mnemonic_phrase)?;
     let accounts = derive_all_accounts(&mnemonic, index)?;
@@ -409,9 +538,7 @@ pub fn import_wallet_private_key(
 ) -> Result<WalletInfo, OwsLibError> {
     let passphrase = passphrase.unwrap_or("");
 
-    if vault::wallet_name_exists(name, vault_path)? {
-        return Err(OwsLibError::WalletNameExists(name.to_string()));
-    }
+    check_import_name(name, vault_path)?;
 
     let private_key = (!private_key_hex.is_empty())
         .then(|| decode_hex_key(private_key_hex))
@@ -514,6 +641,12 @@ pub fn export_wallet(
 ) -> Result<String, OwsLibError> {
     let passphrase = passphrase.unwrap_or("");
     let wallet = vault::load_wallet_by_name_or_id(name_or_id, vault_path)?;
+    if !wallet.exportable {
+        return Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is not exportable: its secret never leaves this vault",
+            wallet.name
+        )));
+    }
     let envelope: CryptoEnvelope = serde_json::from_value(wallet.crypto.clone())?;
     let secret = decrypt(&envelope, passphrase)?;
 
@@ -526,6 +659,11 @@ pub fn export_wallet(
             String::from_utf8(secret.expose().to_vec())
                 .map_err(|_| OwsLibError::InvalidInput("wallet contains invalid key data".into()))
         }
+        // Created not exportable, so refused above; a record that lost the flag is still refused.
+        KeyType::KeyOnly(_) => Err(OwsLibError::InvalidInput(format!(
+            "wallet '{}' is key-only: its key is never exported",
+            wallet.name
+        ))),
     }
 }
 
@@ -616,6 +754,7 @@ fn sign_hash_with_credential(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
@@ -656,6 +795,7 @@ pub fn sign_transaction(
         recovery_id: output.recovery_id,
         transaction,
         passed_through: signable_tx.passed_through,
+        signed_data: None,
     })
 }
 
@@ -915,11 +1055,22 @@ pub fn sign_nep413_message(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
-/// Sign EIP-712 typed structured data. Returns hex-encoded signature.
-/// Only supported for EVM chains.
+/// Whether typed data can be signed for `chain`: its signer has a typed-data form. A network the
+/// signer does not know has none.
+pub fn signs_typed_data(chain: &ows_core::Chain) -> bool {
+    signer_for_chain(chain).is_ok_and(|signer| signer.signs_typed_data())
+}
+
+/// Sign typed structured data in the chain's typed-data form (EIP-712 on EVM chains; on Midnight
+/// MIP-0033's grant request and in-circuit authorisations, MIP-0013's or a grant withdrawal under
+/// MIP-0033's grant scheme, signed by a key-only JubJub wallet for the account its key is bound
+/// to). Returns the hex-encoded signature, and in `signed_data` the typed data as signed when the
+/// signer completed it (a Midnight grant request). A chain whose signer has no typed-data form
+/// refuses.
 ///
 /// Accepts either the owner's passphrase or an API token (`ows_key_...`).
 /// When a token is provided, policy enforcement occurs before signing.
@@ -935,7 +1086,7 @@ pub fn sign_typed_data(
     let credential = passphrase.unwrap_or("");
     let chain = parse_chain(chain)?;
 
-    if chain.chain_type != ows_core::ChainType::Evm {
+    if !signs_typed_data(&chain) {
         return Err(OwsLibError::InvalidInput(
             "EIP-712 typed data signing is only supported for EVM chains".into(),
         ));
@@ -953,18 +1104,25 @@ pub fn sign_typed_data(
         );
     }
 
-    let key = decrypt_signing_key(wallet, chain.chain_type, credential, index, vault_path)?;
+    // The signer checks the typed data before the key is decrypted, as on the token path.
+    let wallet = vault::load_wallet_by_name_or_id(wallet, vault_path)?;
     let signer = signer_for_chain(&chain)?;
+    signer.typed_data_context(&chain, &wallet.key_type, typed_data_json)?;
+    refuse_account_selectors(&wallet, index, address)?;
+    // A key-only wallet's signer takes the wallet's own key; any other wallet signs with the key
+    // derived for the chain.
+    let key = match &wallet.key_type {
+        KeyType::KeyOnly(_) => {
+            let envelope: CryptoEnvelope = serde_json::from_value(wallet.crypto.clone())?;
+            decrypt(&envelope, credential)?
+        }
+        KeyType::Mnemonic | KeyType::PrivateKey => {
+            decrypt_signing_key(&wallet.id, chain.chain_type, credential, index, vault_path)?
+        }
+    };
     signer.verify_sign_message_address(key.expose(), address)?;
-    let evm_signer = ows_signer::chains::EvmSigner;
-    let output = evm_signer.sign_typed_data(key.expose(), typed_data_json)?;
-
-    Ok(SignResult {
-        signature: hex::encode(&output.signature),
-        recovery_id: output.recovery_id,
-        transaction: None,
-        passed_through: false,
-    })
+    let signed = signer.sign_typed_data(&wallet.key_type, key.expose(), typed_data_json)?;
+    Ok(SignResult::typed_data(signed))
 }
 
 /// Sign and broadcast a transaction. Returns the transaction hash.
@@ -995,6 +1153,7 @@ pub fn sign_and_send(
     if credential.starts_with(crate::key_store::TOKEN_PREFIX) {
         let (key_file, wallet_obj) =
             crate::key_ops::load_authorized_wallet(credential, wallet, vault_path)?;
+        refuse_key_only(&wallet_obj)?;
         let wallet_id = wallet_obj.id.clone();
         let signer = signer_for_chain(&chain_info)?;
 
@@ -1109,7 +1268,7 @@ pub fn submit_midnight_transaction(
     rpc_url: Option<&str>,
     vault_path: Option<&Path>,
 ) -> Result<SendResult, OwsLibError> {
-    vault::load_wallet_by_name_or_id(wallet, vault_path)?;
+    refuse_key_only(&vault::load_wallet_by_name_or_id(wallet, vault_path)?)?;
     broadcast_midnight_submission(chain, submission, rpc_url, vault_path)
 }
 
@@ -1190,6 +1349,7 @@ pub fn decrypt_signing_key(
     vault_path: Option<&Path>,
 ) -> Result<SecretBytes, OwsLibError> {
     let wallet = vault::load_wallet_by_name_or_id(wallet_name_or_id, vault_path)?;
+    refuse_key_only(&wallet)?;
     let index = signing_index(&wallet, chain_type, index)?;
     let envelope: CryptoEnvelope = serde_json::from_value(wallet.crypto.clone())?;
     let secret = decrypt(&envelope, passphrase)?;
@@ -1669,6 +1829,7 @@ mod tests {
             rules: vec![ows_core::PolicyRule::AllowedChains { chain_ids }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
 
@@ -1812,6 +1973,76 @@ mod tests {
                 a1.chain_id
             );
         }
+    }
+
+    /// Mark a stored wallet as not exportable, as its creation would.
+    fn keep_in_vault(name: &str, vault: &Path) -> EncryptedWallet {
+        let kept = vault::load_wallet_by_name_or_id(name, Some(vault))
+            .unwrap()
+            .not_exportable();
+        vault::save_encrypted_wallet(&kept, Some(vault)).unwrap();
+        kept
+    }
+
+    #[test]
+    fn a_wallet_that_is_not_exportable_refuses_export_before_decrypting() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path();
+        create_wallet("kept", None, Some("pass"), Some(vault)).unwrap();
+        create_wallet("other", None, None, Some(vault)).unwrap();
+        keep_in_vault("kept", vault);
+
+        for passphrase in [Some("pass"), Some("wrong"), None] {
+            let err = export_wallet("kept", passphrase, Some(vault)).unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "wallet 'kept' is not exportable: its secret never leaves this vault"
+                ),
+                "{err}"
+            );
+        }
+        assert!(export_wallet("other", None, Some(vault)).is_ok());
+    }
+
+    #[test]
+    fn import_never_writes_into_a_wallet_that_is_not_exportable() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path();
+        create_wallet("kept", None, None, Some(vault)).unwrap();
+        let kept = keep_in_vault("kept", vault);
+        let phrase = generate_mnemonic(12).unwrap();
+
+        let attempts = [
+            import_wallet_mnemonic("kept", &phrase, None, None, Some(vault)).unwrap_err(),
+            import_wallet_private_key(
+                "kept",
+                TEST_PRIVKEY,
+                Some("evm"),
+                None,
+                Some(vault),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err(),
+        ];
+        for err in attempts {
+            assert!(
+                err.to_string()
+                    .contains("wallet 'kept' is not exportable: no secret is imported into it"),
+                "{err}"
+            );
+        }
+        let wallets = vault::list_encrypted_wallets(Some(vault)).unwrap();
+        assert_eq!(wallets.len(), 1);
+        assert_eq!(wallets[0].crypto, kept.crypto);
+
+        // Any other taken name is refused as before.
+        create_wallet("taken", None, None, Some(vault)).unwrap();
+        assert!(matches!(
+            import_wallet_mnemonic("taken", &phrase, None, None, Some(vault)),
+            Err(OwsLibError::WalletNameExists(_))
+        ));
     }
 
     #[test]
@@ -3390,6 +3621,7 @@ mod tests {
             rules: vec![],
             executable: Some(script.to_str().unwrap().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         crate::policy_store::save_policy(&policy, Some(dir.path())).unwrap();
@@ -4043,6 +4275,29 @@ mod tests {
             err_msg.contains("only supported for EVM"),
             "expected EVM-only error, got: {err_msg}"
         );
+
+        // Refused before any wallet or token is looked up and any key is decrypted.
+        for (wallet, credential) in [
+            (w.id.as_str(), "wrong"),
+            ("no-such-wallet", "pass"),
+            (&w.id, "ows_key_no-such-token"),
+        ] {
+            let err = sign_typed_data(
+                wallet,
+                "solana",
+                typed_data,
+                Some(credential),
+                None,
+                None,
+                Some(vault),
+            )
+            .unwrap_err();
+            assert!(matches!(err, OwsLibError::InvalidInput(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                "invalid input: EIP-712 typed data signing is only supported for EVM chains"
+            );
+        }
     }
 
     #[test]
@@ -4349,6 +4604,7 @@ mod tests {
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         crate::policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -4502,6 +4758,7 @@ mod tests {
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         crate::policy_store::save_policy(&policy, Some(vault)).unwrap();

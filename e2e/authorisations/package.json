@@ -1,0 +1,29 @@
+{
+  "name": "ows-authorisation-harness",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "compile:gated": "compact compile +0.35.0 contracts/gated.compact contracts/managed/Gated",
+    "compile:account": "compact compile +0.35.0 --feature-zkir-v3 --skip-zk \"$PASSPORT/contract/contracts/account.compact\" contracts/managed/Account && bun src/account-keys.ts",
+    "compile:mint": "compact compile +0.35.0 --compact-path contracts/managed contracts/mint.compact contracts/managed/Mint"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-js": "3.0.0-rc.3",
+    "@midnight-ntwrk/compact-runtime": "0.20.0",
+    "@midnight-ntwrk/midnight-js-contracts": "5.0.0-rc.2",
+    "@midnight-ntwrk/midnight-js-http-client-proof-provider": "5.0.0-rc.2",
+    "@midnight-ntwrk/midnight-js-indexer-public-data-provider": "5.0.0-rc.2",
+    "@midnight-ntwrk/midnight-js-network-id": "5.0.0-rc.2",
+    "@midnight-ntwrk/midnight-js-node-zk-config-provider": "5.0.0-rc.2",
+    "@midnight-ntwrk/midnight-js-types": "5.0.0-rc.2",
+    "@midnight-ntwrk/midnight-js-utils": "5.0.0-rc.2",
+    "@midnightntwrk/ledger-v9": "1.0.0-rc.5",
+    "graphql": "17.0.2"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2"
+  },
+  "overrides": {
+    "@midnight-ntwrk/compact-runtime": "0.20.0"
+  }
+}

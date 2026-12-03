@@ -1,8 +1,8 @@
 use crate::curve::Curve;
 use crate::hd::DerivedKey;
 use crate::zeroizing::SecretBytes;
-use ows_core::policy::TransactionContext;
-use ows_core::ChainType;
+use ows_core::policy::{TransactionContext, TypedDataContext};
+use ows_core::{Chain, ChainType, KeyType};
 
 /// Output of a signing operation.
 #[derive(Debug, Clone)]
@@ -13,6 +13,34 @@ pub struct SignOutput {
     pub recovery_id: Option<u8>,
     /// Public key bytes (needed by chains like Sui whose wire format includes the pubkey).
     pub public_key: Option<Vec<u8>>,
+}
+
+/// Output of [`ChainSigner::sign_typed_data`].
+#[derive(Debug, Clone)]
+pub struct TypedDataSignature {
+    pub output: SignOutput,
+    /// The typed data as it was signed, in the form the chain transmits it, when the chain's
+    /// typed-data form leaves members for the signer to fill in (its own key, the time, a nonce):
+    /// the caller needs the completed text along with the signature over it. `None` when the
+    /// caller's typed data was signed as given.
+    pub signed_data: Option<String>,
+}
+
+impl TypedDataSignature {
+    /// A signature over the caller's typed data as given.
+    pub fn of(output: SignOutput) -> Self {
+        Self {
+            output,
+            signed_data: None,
+        }
+    }
+}
+
+/// The refusal of a chain whose signer implements no typed-data form.
+fn typed_data_unsupported() -> SignerError {
+    SignerError::UnsupportedChain(
+        "EIP-712 typed data signing is only supported for EVM chains".into(),
+    )
 }
 
 /// Trait for chain-specific signing operations.
@@ -126,6 +154,77 @@ pub trait ChainSigner: Send + Sync {
             data: None,
             chain_extra: None,
         })
+    }
+
+    /// Whether this chain has a typed-data form. Callers ask before they look up a wallet or a token,
+    /// and refuse every other chain there, instead of matching on the chain type themselves.
+    fn signs_typed_data(&self) -> bool {
+        false
+    }
+
+    /// Check typed data in this chain's typed-data form and describe it for the policies, before
+    /// any key is released: `chain` is the chain the request names, `key` the kind of key the
+    /// wallet holds as its record describes it, readable without the secret. A request this
+    /// returns an error for is never signed and never reaches a policy.
+    ///
+    /// The default refuses: a chain signs typed data only when its signer implements this and
+    /// [`ChainSigner::sign_typed_data`].
+    fn typed_data_context(
+        &self,
+        chain: &Chain,
+        key: &KeyType,
+        typed_data_json: &str,
+    ) -> Result<TypedDataContext, SignerError> {
+        let _ = (chain, key, typed_data_json);
+        Err(typed_data_unsupported())
+    }
+
+    /// Sign typed data in this chain's typed-data form: `key` describes the wallet's key as in
+    /// [`ChainSigner::typed_data_context`], `private_key` is the secret the wallet holds for this
+    /// chain. The default refuses.
+    fn sign_typed_data(
+        &self,
+        key: &KeyType,
+        private_key: &[u8],
+        typed_data_json: &str,
+    ) -> Result<TypedDataSignature, SignerError> {
+        let _ = (key, private_key, typed_data_json);
+        Err(typed_data_unsupported())
+    }
+
+    /// Check a key-only wallet's binding, by the rule this chain's signer holds the key to when it
+    /// signs: `chain` is the chain the binding names, `key` the kind of key that carries it. A
+    /// wallet this returns an error for is not created, since nothing would ever sign with its key.
+    ///
+    /// The default refuses: a chain takes a binding only when its signer signs something with a
+    /// key-only wallet.
+    fn check_binding(&self, chain: &Chain, key: &KeyType) -> Result<(), SignerError> {
+        let _ = key;
+        Err(SignerError::UnsupportedChain(format!(
+            "{} signs nothing with a key-only wallet, so no key can be bound to it",
+            chain.chain_id
+        )))
+    }
+
+    /// The domains this chain signs typed data under with the key `key` describes, named as the
+    /// specifications that define them name them, so a consumer can read what a wallet signs
+    /// before asking it to. `chain` is the chain the key is bound to. Readable without the secret.
+    ///
+    /// The default is none: a chain that names no fixed typed-data domains for such a key.
+    fn typed_data_domains(&self, chain: &Chain, key: &KeyType) -> Vec<String> {
+        let _ = (chain, key);
+        Vec::new()
+    }
+
+    /// Whether a token signs the typed data `context` describes only when one of its policies lists
+    /// its domain ([`ows_core::PolicyRule::AllowedTypedDataDomains`]): true where this signer cannot
+    /// check the types the request gives its values, so a policy that reads them could be misled.
+    /// The owner, who runs no policy, is not held to it.
+    ///
+    /// The default is false: what a signer describes is what it signs.
+    fn typed_data_needs_listing(&self, context: &TypedDataContext) -> bool {
+        let _ = context;
+        false
     }
 
     /// Whether [`ChainSigner::make_transaction_context`] needs an RPC URL to do its work.

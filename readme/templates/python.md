@@ -34,6 +34,7 @@ print(sig["signature"])
 | Function | Description |
 |----------|-------------|
 | `create_wallet(name, passphrase?, words?, vault_path?)` | Create a new wallet with addresses for the current auto-derived chain set |
+| `create_key_only_wallet(name, curve, bind, passphrase?, vault_path_opt?, scheme?)` | Create a wallet holding one key on `curve` (`jubjub`) bound to what it is made for and to one signing `scheme`: no mnemonic, no accounts, never exported |
 | `import_wallet_mnemonic(name, mnemonic, passphrase?, index?, vault_path?)` | Import a wallet from a BIP-39 mnemonic |
 | `import_wallet_private_key(name, private_key_hex, chain?, passphrase?, vault_path?, secp256k1_key?, ed25519_key?, ed25519_bip32_key?)` | Import a wallet from a private key |
 | `list_wallets(vault_path?)` | List all wallets in the vault |
@@ -45,7 +46,7 @@ print(sig["signature"])
 | `sign_hash(wallet, chain, hash_hex, passphrase?, index?, vault_path?)` | Sign a raw 32-byte hash on a secp256k1-backed chain |
 | `sign_authorization(wallet, chain, address, nonce, passphrase?, index?, vault_path?)` | Sign an EIP-7702 authorization tuple |
 | `sign_nep413_message(wallet, chain, message, nonce_hex, recipient, callback_url?, passphrase?, index?, vault_path?)` | Sign a NEAR NEP-413 off-chain message |
-| `sign_typed_data(wallet, chain, typed_data_json, passphrase?, index?, vault_path?, address?)` | Sign EIP-712 typed data (EVM only) |
+| `sign_typed_data(wallet, chain, typed_data_json, passphrase?, index?, vault_path?, address?)` | Sign typed data in the chain's form: EIP-712 on EVM chains, a grant request or an authorisation on Midnight (with a bound key-only wallet) |
 | `sign_transaction(wallet, chain, tx_hex, passphrase?, index?, vault_path?)` | Sign a raw transaction |
 | `sign_and_send(wallet, chain, tx_hex, passphrase?, index?, rpc_url?, vault_path?)` | Sign and broadcast a transaction |
 | `generate_mnemonic(words?)` | Generate a BIP-39 mnemonic phrase |

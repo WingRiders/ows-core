@@ -89,8 +89,36 @@ Each wallet is stored as a single JSON file extending the Ethereum Keystore v3 s
 | `created_at` | string | yes | ISO 8601 creation timestamp |
 | `accounts` | array | yes | Derived accounts (see Account object) |
 | `crypto` | object | yes | Encryption parameters (see Crypto object) |
-| `key_type` | string | yes | `mnemonic` (BIP-39) or `private_key` (raw) |
+| `key_type` | string or object | yes | `mnemonic` (BIP-39), `private_key` (raw), or `{"key_only": {…}}` (one key on a named curve, see below) |
 | `metadata` | object | no | Extensible metadata |
+| `exportable` | boolean | no | `false` for a wallet whose secret stays in this vault: export refuses it, and no import writes a secret under its name. Set at creation; nothing clears it. Absent (exportable) otherwise. |
+
+### Key-only wallets
+
+A key-only wallet holds one key on a named curve, drawn in the vault from OS randomness rather than derived from a mnemonic. It has no accounts (`"accounts": []`) and stays out of the per-chain derivation every other wallet gets. It is created with `"exportable": false`.
+
+```json
+{
+  "accounts": [],
+  "key_type": {
+    "key_only": {
+      "curve": "jubjub",
+      "public_key": "3f9a07c2…e41bc21e",
+      "bind": "midnight:preview:7a1ec0de…c09d"
+    }
+  },
+  "exportable": false
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `curve` | string | yes | The key's curve. `jubjub`: Midnight's in-circuit curve |
+| `public_key` | string | yes | The public key in its curve's wire form, lowercase hex. For JubJub, `x ‖ y`, each a 32-byte little-endian field element (128 hex digits) |
+| `bind` | string | no | What the key was made for, `<chain>:<network>:<address>` in the style of CAIP-10, stored as given. The chain's signer checks it when the wallet is created, by the rule it signs by, and refuses to sign for anything else. OWS creates no key without one, and signs nothing with a record that has none |
+| `scheme` | string | no | The one signing scheme the key was made for, stored as given and never changed. The chain's signer checks it as it checks the binding. Midnight reads a record without one as a grant key, `midnight:account:grant:auth:v1` |
+
+Everything in the record is readable without a credential, as a wallet's addresses are.
 
 ## API Key File Format
 
@@ -133,7 +161,7 @@ Each API key is stored as a JSON file in `~/.ows/keys/`. The key file contains m
 
 The `keys/` directory and its contents use the same strict permissions as `wallets/` (`700` for the directory, `600` for files) because `wallet_secrets` contains encrypted key material and `token_hash` must be protected against local reads.
 
-Revoking an API key means deleting the key file. The encrypted secret copies are destroyed. The original wallet file and other API keys are unaffected.
+Revoking an API key means deleting the key file. The encrypted secret copies are destroyed. The original wallet file and other API keys are unaffected. Deleting a wallet is the reverse: it deletes the wallet file only, and every API key made for the wallet keeps its encrypted copy until that key is revoked.
 
 ### Crypto Object
 
@@ -177,6 +205,7 @@ The `ciphertext` contains the encrypted form of either:
 
 - **BIP-39 mnemonic entropy** (128 or 256 bits) — when `key_type` is `mnemonic`. The mnemonic can derive keys for any supported chain via BIP-44 derivation paths.
 - **Raw private key** (32 bytes for secp256k1/ed25519) — when `key_type` is `private_key`. Used for imported single-chain keys.
+- **The one key of a key-only wallet**, in the form its curve's signer reads — when `key_type` is `key_only`. A JubJub key is stored as 64 hex digits of its little-endian scalar.
 
 Storing the mnemonic (rather than individual private keys) enables a single encrypted blob to derive accounts across multiple chains and indices.
 
@@ -210,7 +239,9 @@ Current CLI audit operations:
 |---|---|---|
 | `create_wallet`, `import_wallet`, `export_wallet`, `delete_wallet`, `rename_wallet` | wallet | the vault's wallet set changes |
 | `sign_transaction` | wallet | a transaction signing is **attempted**, whether or not it is broadcast |
-| `sign_message` | wallet | a message or EVM typed-data signing is **attempted** |
+| `sign_message` | wallet | a message or typed-data signing is **attempted** |
+| `sign_grant_request` | wallet | a Midnight grant request is signed, or refused by a policy |
+| `sign_authorisation` | wallet | a Midnight in-circuit authorisation (a contract call's signature) is signed, or refused by a policy: under MIP-0013's scheme, or under MIP-0033's for a grant withdrawal |
 | `broadcast_transaction` | wallet | signed bytes are submitted to a node |
 | `read_balance` | wallet | an API token unseals a Midnight account key to read its balances, whether the policy allows it or not |
 | `create_api_key`, `revoke_api_key` | wallet | an agent credential is minted or revoked — one record per wallet the key reaches |
@@ -220,12 +251,22 @@ Signing and broadcasting are recorded separately, because they are separable: a 
 
 A command that both signs and broadcasts (`sign send-tx`) writes both records: a policy gates the signing, so recording only the broadcast would leave the signing half invisible — and a refused attempt invisible entirely.
 
+`details` is a flat list of `name=value` fields separated by `, `. Text OWS did not make itself (typed data, names, policy ids, a policy's reason, a node's transaction hash) has `%`, `,`, `=`, control characters, line and paragraph separators (U+2028, U+2029) and format characters (Unicode's Cf, the bidi controls among them) percent-encoded as UTF-8, so it cannot end its own field or line, add another, or reorder what a viewer shows; percent-decoding a value gives the text back. A policy id in a list has its spaces encoded too, and a rename is `<old> -> <new>`, with `>` encoded inside the names.
+
 Signing records carry two `details` fields:
 
 - `actor=owner` or `actor=api_key` — distinguishing what a human did from what an autonomous agent did under a minted token. The token itself is never recorded.
 - `outcome=allowed`, or `outcome=denied, policy=<id>, reason=<text>` — the policy verdict. A denial is recorded under the **same** operation name as a success, so a refused attempt is a record rather than an absence, and an agent repeatedly hitting its cap is visible in the trail.
 
-Only a policy denial is recorded as `outcome=denied`. Any other failure — a network error, a malformed request, a missing prover — is the operation breaking rather than a policy deciding, and is not an audit event. `reason` is text an executable policy produced, so implementations SHOULD bound its length.
+A message, typed-data or grant-request record says more about who asked and what was signed:
+
+- Under a token, `key_id=<id>, key_name=<name>` right after the actor, and on allow `policy=<ids>` (space-separated, or `none`) after the outcome: the policies that allowed it.
+- Typed data adds `primary_type=<type>`.
+- A Midnight in-circuit authorisation (`sign_authorisation`), under either scheme, is a typed-data record that names its circuit as `primary_type`, its scheme and the account, and a grant withdrawal its `grant_id=<64 hex>` before the scheme: `kind=typed_data, actor=api_key, key_id=…, key_name=treasury-agent, primary_type=swap_exact_in, scheme=midnight:account:auth:v1, account=<64 hex>, outcome=allowed, policy=dex-only`, or `… primary_type=withdraw_shielded, grant_id=9c41…, scheme=midnight:account:grant:auth:v1, account=<64 hex>, outcome=allowed, policy=passport-grant`.
+- A grant request (`sign_grant_request`) names the wallet, its key and the account it is bound to, and once signed the digest its proof signs and when it expires: `kind=grant_request, actor=owner, name=treasury-agent, public_key=<128 hex>, account=<64 hex>, request_digest=<64 hex>, expires_at=<unix seconds>, outcome=allowed`.
+- Creating a key-only wallet records `create_wallet` with `kind=key_only, curve=jubjub, name=<name>, public_key=<hex>`, then `bind=<chain>:<network>:<address>` and the binding's chain as `chain_id` when the key is bound.
+
+Only a policy denial is recorded as `outcome=denied`. Any other failure — a network error, a malformed request, a missing prover — is the operation breaking rather than a policy deciding, and is not an audit event. `reason` is text an executable policy produced, so implementations SHOULD bound its length and MUST encode it as above.
 
 All fields except `timestamp` and `operation` are optional. `wallet_id` is present for every **wallet-scoped** operation and is always the wallet's id, never its (renameable) name; it is absent for **vault-scoped** operations — policy registration and deletion — which belong to no single wallet. Omitting it, rather than recording a placeholder, keeps a per-wallet query over the log from picking up records that are not about a wallet.
 

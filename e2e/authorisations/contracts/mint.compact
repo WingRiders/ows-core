@@ -1,0 +1,26 @@
+pragma language_version 0.27;
+
+// Funds the Passport account the grant withdrawals spend from: mints a test token to it and calls its
+// deposit_unshielded in the same call tree, so no wallet pays any value in.
+
+import CompactStandardLibrary;
+
+contract Account {
+  circuit deposit_unshielded(color: Bytes<32>, amount: Uint<128>): [];
+}
+
+export ledger account: Account;
+export ledger account_address: ContractAddress;
+
+constructor(a: Account, address: ContractAddress) {
+  account = disclose(a);
+  account_address = disclose(address);
+}
+
+export circuit fund(amount: Uint<64>): Bytes<32> {
+  const color = mintUnshieldedToken(
+    pad(32, "ows-e2e"), disclose(amount), left<ContractAddress, UserAddress>(account_address)
+  );
+  account.deposit_unshielded(color, disclose(amount) as Uint<128>);
+  return color;
+}

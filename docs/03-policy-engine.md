@@ -104,6 +104,7 @@ Delete the API key file. The encrypted secret copy is gone. `SHA256(T)` matches 
 | Token + disk access | Can decrypt, but requires bypassing OWS process entirely |
 | Owner passphrase changed | API keys unaffected (independently encrypted) |
 | API key revoked | Encrypted copy deleted — token decrypts nothing |
+| Wallet deleted | API keys made for it keep their encrypted copies until they are revoked |
 | Multiple API keys | Independent encrypted copies; revoking one doesn't affect others |
 
 ## Declarative Policy Rules
@@ -157,6 +158,22 @@ Restricts which smart contracts an API key can sign EIP-712 typed data for. The 
 }
 ```
 
+### `allowed_typed_data_domains`
+
+Restricts which typed data an API key can sign to the domains it lists, by the name the request is signed under: EIP-712's `domain.name`, or on Midnight the tag.
+
+```json
+{
+  "type": "allowed_typed_data_domains",
+  "domains": ["midnight:account:auth:v1:set_note"]
+}
+```
+
+**Behavior:**
+- For anything but `sign_typed_data`, this rule **passes through**.
+- For `sign_typed_data`, the domain name must be in the list, whole and exactly as written. Typed data without one is **denied**.
+- Where the chain's signer cannot check the types a request gives its values, a token signs it only when one of its policies lists the domain in this rule. That holds for every circuit under MIP-0013's scheme `midnight:account:auth:v1` ([Midnight](midnight.md#what-it-signs)). List a tag only in a policy whose executable knows the circuit's layout and reads `signed_bytes`, not `args`: the rule on its own lets the token sign any values under that tag.
+
 ## Custom Executable Policies
 
 For anything declarative rules can't express — on-chain simulation, external API calls, complex business logic. Custom executables are the escape hatch.
@@ -171,6 +188,7 @@ echo '<PolicyContext JSON>' | /path/to/policy-executable
 - The executable MUST write a single `PolicyResult` JSON object to stdout
 - A non-zero exit code is treated as a denial
 - Stderr is captured by the evaluation path and may be surfaced in denial details
+- The executable inherits OWS's environment except `OWS_PASSPHRASE` and `LWS_PASSPHRASE`: under an agent the passphrase is the API token, which a policy has no use for
 
 ### Evaluation order within a policy
 
@@ -212,6 +230,7 @@ Policies are JSON files stored in `~/.ows/policies/`:
 | `rules` | array | no | Declarative rules (see above). Evaluated in-process. |
 | `executable` | string | no | Absolute path to a custom policy executable |
 | `config` | object | no | Static configuration passed to the executable via `PolicyContext.policy_config` |
+| `timeout_ms` | integer | no | How long the executable has to answer before the request is denied, in milliseconds (default `5000`), from its start, reading its input included |
 | `action` | string | yes | Currently `"deny"` only. Denied policies block the request. |
 
 A policy MUST have at least one of `rules` or `executable`. If `executable` is set, it MUST point to an executable file when the policy is evaluated.
@@ -250,6 +269,7 @@ The base JSON object available to policy evaluation:
 | `transaction` | object | no | The signing payload. Present for `sign_transaction`, `sign_message`, and `sign_hash`; omitted for `sign_typed_data`, which exposes its payload via `typed_data.raw_json` instead, and for `read_balance`, which signs nothing. See below. |
 | `spending` | object | yes | Lightweight spending metadata currently exposed by the engine |
 | `timestamp` | string | yes | ISO 8601 timestamp of the signing request |
+| `typed_data` | object | no | Present for `sign_typed_data`. See below. |
 
 For executable policies, the engine injects `policy_config` into the JSON payload when the policy file includes a `config` object.
 
@@ -294,7 +314,7 @@ Rust consumers are unaffected: the type change breaks at compile time.
 
 ### `typed_data` (optional)
 
-Present only for `sign_typed_data` calls. Omitted entirely for `sign_message` and `sign_transaction`.
+Present only for `sign_typed_data` calls. Omitted entirely for `sign_message` and `sign_transaction`. The chain's signer builds it from its own typed-data form before any key is released: EIP-712 on EVM chains, MIP-0033's grant forms and MIP-0013 authorisations on Midnight.
 
 ```json
 {
@@ -309,7 +329,73 @@ Present only for `sign_typed_data` calls. Omitted entirely for `sign_message` an
 }
 ```
 
+| Field | Type | Always Present | Description |
+|---|---|---|---|
+| `verifying_contract` | string | no | The domain's verifying contract (on Midnight, the account contract) |
+| `domain_chain_id` | integer | no | The EIP-712 `domain.chainId` |
+| `primary_type` | string | yes | The typed data's primary type |
+| `domain_name` | string | no | The domain's name |
+| `domain_version` | string | no | The domain's version |
+| `raw_json` | string | yes | The typed data exactly as the caller sent it |
+| `chain_extra` | object | no | Chain-specific detail the fields above cannot carry, filled by the chain's signer, as `transaction.chain_extra` is for transactions. Absent for EIP-712. |
+
 All fields except `primary_type` and `raw_json` are optional (the EIP-712 domain can omit any field). Executable policies can use `raw_json` to inspect the full typed data structure including message fields.
+
+On Midnight, a key-only JubJub wallet signs MIP-0033's grant request and in-circuit authorisation requests, under MIP-0013's scheme or MIP-0033's grant scheme, for the account its key is bound to (see [Midnight](midnight.md#key-only-jubjub-wallets-and-mip-0033-grants)), and `chain_extra` holds the key's public key and what gets signed.
+
+A grant request names `GrantRequest` as `primary_type` and `midnight:account:grant:request:v1` as `domain_name`; its `chain_extra` is `public_key`, the signing key's public key (128 hex digits, `x ‖ y`, each a 32-byte little-endian field element, from which a policy can recompute a grant id), and `fields`, the draft's members as written. Unlike an authorisation's values below, OWS does not bring them into one form, because the request is signed as transmitted: `"0500000"`, `5e5` or `0x`-prefixed and uppercase hex reach the policy as the caller wrote them. So a policy that allows grant requests MUST refuse values that are not in plain form: integers as decimal strings without leading zeros, bytes as lowercase hex without `0x`.
+
+An authorisation request names its circuit (for a grant, its operation) as `primary_type` and its tag, `<scheme>:<circuit>`, as `domain_name`, so a policy keys its rules on the tag. Its `chain_extra` carries the key's public key, the circuit, the arguments and witness values, whether OWS checked their types (`types_checked`), the bytes they are signed as (`signed_bytes`), and the scheme's own members under their MIP names: MIP-0013's `auth_nonce`, or a grant's `grant_id`, `issued_at` and `nonce`. The values are in one form, however the request writes them: hex lowercase without `0x`, integers as decimal strings without leading zeros. `raw_json` stays as the caller wrote it: a policy that reads values from there normalises them itself. A grant withdrawal:
+
+```json
+{
+  "typed_data": {
+    "primary_type": "withdraw_shielded",
+    "verifying_contract": "7a1ec0de…c09d",
+    "domain_name": "midnight:account:grant:auth:v1:withdraw_shielded",
+    "raw_json": "{…}",
+    "chain_extra": {
+      "public_key": "3f9a07c2…e41bc21e",
+      "circuit": "withdraw_shielded",
+      "args": [{ "type": "ZswapCoinPublicKey", "value": "e7d2…40f1" }, { "type": "Bytes<32>", "value": "02c4…91ab" },
+               { "type": "Uint<128>", "value": "300000" }, { "type": "Bytes<192>", "value": "…" },
+               { "type": "Bytes<32>", "value": "…" }],
+      "witnesses": [{ "type": "QualifiedShieldedCoinInfo", "fields": [
+        { "type": "Bytes<32>", "value": "88a0…3c5e" }, { "type": "Bytes<32>", "value": "02c4…91ab" },
+        { "type": "Uint<128>", "value": "450000" }, { "type": "Uint<64>", "value": "1093" }] }],
+      "types_checked": true,
+      "signed_bytes": "e7d2…40f102c4…91ab…",
+      "grant_id": "9c41…7b18",
+      "issued_at": "41",
+      "nonce": "0"
+    }
+  }
+}
+```
+
+An authorisation's signature covers its values' bytes, not their types. Under MIP-0033's grant scheme OWS signs three operations, `withdraw_unshielded`, `withdraw_shielded` and `withdraw_shielded_to_contract`, and refuses any typing but the circuit's own, so `types_checked` is `true` and a policy reads a value by its position under the tag (here `args[2]` is the amount). Any other grant operation is refused before a policy runs, Passport's fourth, `withdraw_unshielded_ct`, included. Under MIP-0013's scheme `types_checked` is `false`, and a request reaches a policy only when one of the token's policies lists its tag in [`allowed_typed_data_domains`](#allowed_typed_data_domains): the typing is the caller's, and a policy MUST NOT judge `args` or `witnesses` on their own. It cuts `signed_bytes`, the arguments then the witness values end to end, by the layout of the circuit it knows, or denies. The signing path gives the tag, `args`, `types_checked` and `signed_bytes`, not a call record: `contracts` is only in `transaction.chain_extra`, for a transaction OWS funds and reads the calls from. A MIP-0013 authorisation:
+
+```json
+{
+  "typed_data": {
+    "primary_type": "swap_exact_in",
+    "verifying_contract": "7a1ec0de…c09d",
+    "domain_name": "midnight:account:auth:v1:swap_exact_in",
+    "raw_json": "{…}",
+    "chain_extra": {
+      "public_key": "3f9a07c2…e41bc21e",
+      "circuit": "swap_exact_in",
+      "args": [{ "type": "Bytes<32>", "value": "02c4…91ab" }, { "type": "Uint<128>", "value": "300000" }],
+      "witnesses": [],
+      "types_checked": false,
+      "signed_bytes": "02c4…91abe0930400000000000000000000000000",
+      "auth_nonce": "7"
+    }
+  }
+}
+```
+
+Every form names the account contract in `verifying_contract`. A request whose form, scheme, account or network is wrong is refused before any policy runs.
 
 ## PolicyResult
 
@@ -335,9 +421,12 @@ For custom executable policies only (declarative rules cannot fail in these ways
 | Executable exits with code 0, valid JSON on stdout | Use the `PolicyResult` as the verdict |
 | Executable exits with non-zero code | **Deny.** Treat as `{ "allow": false }`. |
 | Executable does not produce valid JSON on stdout | **Deny.** |
-| Executable does not exit within 5 seconds | **Deny.** Kill the process. |
+| Executable has read its input and does not exit within the policy's `timeout_ms` (default 5000 ms) | **Deny.** Kill the process. |
+| Executable answers after `timeout_ms`, even if it has exited by the time OWS looks | **Deny.** |
 | Executable not found or not executable | **Deny.** |
 | Unknown declarative rule type | **Deny.** Fail closed on unrecognized rules. |
+
+A verdict that comes after `timeout_ms` is never used, but OWS does not always stop waiting then. It waits on, and denies afterwards, for an executable that does not read an input larger than a pipe holds (often 64 KiB), until it reads the input or exits, and for one that exits while a process it started keeps its output open, until that is closed. Neither process is killed while OWS waits this way.
 
 The default-deny stance ensures that policy failures are never silently bypassed.
 

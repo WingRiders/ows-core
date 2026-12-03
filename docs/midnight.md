@@ -1656,6 +1656,290 @@ knowable at the first pass, so there is nothing to re-evaluate.
   `addUnshieldedLiquidity` call and cross-checks the address and entry point against what the
   indexer independently reports for that transaction.
 
+## Key-only JubJub wallets and MIP-0033 grants
+
+**Purpose:** hold the JubJub key a contract issues a scoped grant to (MIP-0033), or registers as
+the authoriser of its gated circuits (MIP-0013), so an agent can act within what the contract allows
+through OWS without ever holding the key.
+
+```sh
+ows wallet create --name treasury-agent --key jubjub --bind midnight:preview:<account>
+ows sign message --wallet treasury-agent --chain midnight:preview --typed-data grant.json
+ows policy create --file passport-grant.json
+ows key create --name treasury-agent --wallet treasury-agent --policy passport-grant
+OWS_PASSPHRASE="$TOKEN" ows sign message --wallet treasury-agent --chain midnight:preview --json \
+  --typed-data withdraw.json
+# → { "signature": "<208 hex: R.x ‖ R.y ‖ s ‖ u64le(grind_nonce)>",
+#     "scheme": "midnight:account:grant:auth:v1", "public_key": "<128 hex>",
+#     "fields": { "pk": …, "sigR": …, "sigS": …, "grindNonce": … } }
+
+# For a contract that gates its circuits by MIP-0013, a key made for that scheme
+ows wallet create --name dex-agent --key jubjub --bind midnight:preview:<contract> \
+  --scheme midnight:account:auth:v1
+ows sign message --wallet dex-agent --chain midnight:preview --json --typed-data auth.json
+# → the same, with "scheme": "midnight:account:auth:v1"
+```
+
+### The key and its binding
+
+`--key jubjub` creates a key-only wallet: one JubJub scalar drawn from OS randomness, never derived
+from a mnemonic, with no accounts. It is created not exportable, so no import writes over it, and OWS
+offers no command or call that returns its secret. Losing it loses a grant or a registration, not
+funds; the remedy is a new key, granted or registered again. Deleting the wallet does not revoke the
+key on chain, and leaves the API keys made for it, each with its encrypted copy, until they are
+revoked too.
+
+Not exportable does not mean that nobody can take the key out of the vault. Two files hold it: the
+wallet file, encrypted under the passphrase the wallet was created with, and the file of each API key
+made for it, encrypted under that key's token. Whoever has a token and its file has the key itself,
+with no policy and no audit record between; so does whoever can read the wallet file, if the
+passphrase is empty (below).
+
+`--bind midnight:<network>:<account>` stores the account contract (64 hex digits) and network the
+key is made for, in the style of CAIP-10. OWS keeps it as text; the Midnight signer reads it and
+refuses any request whose network or account differs, and refuses an unbound key outright. It checks
+the binding by the same rule when the wallet is created, and refuses one it could never sign for
+then; `--key` is refused without `--bind`, since a binding is not added later. The binding is a
+safety net, not a security boundary: the withdrawal bytes already name the account and the contract
+enforces the grant, but the binding stops a swapped draft, or one key becoming grantee on several
+accounts, which would widen what one leaked token reaches.
+
+`--scheme` is the one authorisation scheme the key signs under, fixed when it is made and stored with
+it. Without it the key is a grant key, `midnight:account:grant:auth:v1`: it signs the grant request and
+the grant operations, and never `midnight:account:auth:v1`, whose tags on a Passport account are the
+device circuits (`add_device` among them). With `--scheme midnight:account:auth:v1` the key is for a
+contract that gates its circuits by MIP-0013, and signs nothing of a grant. Any other scheme makes no
+key. There is no command that changes a key's scheme: another use takes another key.
+
+The public key travels as 128 lowercase hex digits, `x ‖ y`, each a 32-byte little-endian field
+element (MIP-0033 §3.4). Its fingerprint is the first and last 8 of those digits in groups of four,
+`3f9a 07c2 … e41b c21e`: MIP-0033 asks for a short fingerprint without defining one, and this is
+OWS's proposal. `wallet list` shows the public key, the fingerprint and the binding without a
+credential.
+
+It also lists what the key signs, as the domains the MIPs name. A grant key:
+`midnight:account:grant:request:v1` (MIP-0033 §9.2) and `midnight:account:grant:auth:v1` (MIP-0033's
+grant withdrawals). A key made for MIP-0013: `midnight:account:auth:v1`. To the last two a call appends
+its operation or circuit. This is the capability the
+Passport SDK reads before it asks: a listed domain is one OWS signs, and a later version of a form is
+a new string, listed only once OWS signs it. The Midnight signer computes the list from the key's
+curve, binding and scheme; the list itself is not stored, and a key bound to nothing lists none
+(`wallet list --json`, `getWallet().key.signs` in the bindings).
+
+### What it signs
+
+Two typed-data forms, told apart by their top-level members: an authorisation request names its
+`scheme`, a grant request draft does not. Everything else is refused for a key-only wallet, by the
+owner and under a token, before a key is released or a policy runs: messages, hashes, transactions,
+relays, EIP-712, funding and balances.
+
+- **A grant request.** `sign message --typed-data` with a draft, a §9.1 `GrantRequest` without
+  `v`, `grantee`, `iat`, `exp` and `nonce`, whose `chain` and `account` match the binding and whose
+  `grants` is a non-empty array of objects (what each grant says is not checked: OWS holds no scope
+  schema). OWS puts `v: 1` first, keeps the draft's members in order, then adds `grantee`
+  (`{"scheme":"schnorr_jubjub","pk":"<128 hex>"}`), `iat` (now), `exp` (`iat` + 600, MIP-0033's
+  maximum) and a random 32-byte `nonce` in hex. It serialises once as compact JSON, takes
+  `request = base64url_nopad(utf8(json))` and signs
+  `request_digest = SHA256(pad(64, "midnight:account:grant:request:v1") ‖ ascii(request))` in the
+  off-chain form: `c = int_le(SHA256(R ‖ pk ‖ d)) mod r_J`, `s = r + c·sk`, 96 bytes `R.x ‖ R.y ‖ s`.
+  It prints the request, the proof `{"type":"signature","key_signature":"<192 hex>"}`, the
+  fingerprint and `expires in 600 s`. A request that expired is signed again.
+- **An in-circuit authorisation.** `sign message --typed-data` with an authorisation request, the
+  call a contract's gated circuit will check a signature for. OWS signs two schemes and no other, a
+  key the one it was made for, each laying the challenge out as its MIP fixes it:
+
+  | `scheme` | MIP | Its own members | Challenge |
+  |---|---|---|---|
+  | `midnight:account:auth:v1` | MIP-0013 §5.1 | `authNonce`, the account's authorisation counter | `[DST, self, R, pk, ...args, ...witness_values, auth_nonce, grind_nonce]` |
+  | `midnight:account:grant:auth:v1` | MIP-0033 §6.3 | `grantId`, `issuedAt` and `nonce`, the grant record's counter | `[DST, self, R, pk, grant_id, issued_at, ...args, ...witness_values, nonce, grind_nonce]` |
+
+  ```json
+  {"scheme": "midnight:account:grant:auth:v1", "account": "<64 hex>", "circuit": "withdraw_shielded",
+   "grantId": "<64 hex>", "issuedAt": "41",
+   "args": [{"type": "ZswapCoinPublicKey", "value": "…"}, {"type": "Bytes<32>", "value": "…"},
+            {"type": "Uint<128>", "value": "300000"}, {"type": "Bytes<192>", "value": "…"},
+            {"type": "Bytes<32>", "value": "…"}],
+   "witnesses": [{"type": "QualifiedShieldedCoinInfo", "fields": [{"type": "Bytes<32>", "value": "…"}, …]}],
+   "nonce": "0"}
+  ```
+
+  The caller names the scheme and the circuit (for a grant, its operation: `withdraw_shielded`,
+  `withdraw_shielded_to_contract`, `withdraw_unshielded`); OWS composes the tag
+  `<scheme>:<circuit>` and hashes it into `DST = persistentHash(pad(64, tag))` itself, so it never
+  takes DST bytes or a hashed tag. `account` is the contract the call runs on and must be the
+  binding's account; `circuit` is a Compact identifier; `args` are the circuit's signed arguments in
+  declaration order, without the authorising material (`pk`, the signature, and whatever the circuit
+  reads from its own state); `witnesses` are the values its witnesses return, in invocation order (a
+  shielded withdrawal's coin). A value is `{"type", "value"}` for a primitive (`Bytes<n>`, `Uint<n>`
+  up to 128 bits, `ContractAddress`, `UserAddress`, `ZswapCoinPublicKey`, `JubjubPoint` as `x ‖ y`
+  big-endian), bytes as hex and integers as decimal strings (a JSON number works up to 2^64 − 1;
+  above that only a string does), or `{"type": "<struct>", "fields": […]}` for a struct, nested at
+  most 8 deep. Unknown, missing or repeated members are refused, as are another scheme's members and
+  any other `scheme`.
+
+  In both forms, a key that stands twice in one object is refused at any depth, and so is one
+  beginning with `$serde_json::private::`, which OWS's JSON parser would read as a number or as raw
+  JSON where any other parser sees an object.
+
+  OWS rebuilds the challenge with Compact's `persistentHash` through the ledger's own encoder,
+  grinds `grind_nonce` until it is below r_J and returns 104 bytes, `R.x ‖ R.y ‖ s ‖
+  u64le(grind_nonce)`. With `--json` it also returns the scheme, the public key and `fields`, the
+  authorising material as the circuit takes it: `pk`, `sigR` and `sigS` as big-endian hex numbers
+  (the form the contract runtime prints) and `grindNonce`. Any contract that gates its circuits on a
+  signature over one of the two templates, verified in-circuit against a registered key, is signed
+  for alike; the types of MIP-0033's three withdrawals are the only layouts built in. MIP-0033's
+  reference recipes write the grant challenge as SHA-256 over a
+  little-endian concatenation; for these types that is the same bytes as `persistentHash`, which is
+  what the account contract runs (the reference vectors check it). Each authorisation is signed when
+  it is asked for and kept nowhere, so the same request signed twice gives two signatures.
+
+  **Types are not signed.** The challenge covers each value's bytes at its width, in order. It does
+  not cover a value's type beyond its width, struct names, or where `args` end and `witnesses` begin:
+  `{"type": "Bytes<16>"}` twice hashes like one `Bytes<32>`. The contract is not misled, since its
+  circuit has its own types; a policy that reads `args` could be, since the request's typing is the
+  caller's. So OWS holds the types of the three grant withdrawals and refuses, for the owner and a
+  token alike and before any policy runs, a request whose `args` and `witnesses` are not exactly
+  these, type names included:
+
+  | Tag, after `midnight:account:grant:auth:v1:` | `args` | `witnesses` |
+  |---|---|---|
+  | `withdraw_unshielded` | color `Bytes<32>`, amount `Uint<128>`, recipient `UserAddress` | none |
+  | `withdraw_shielded` | recipient `ZswapCoinPublicKey`, color `Bytes<32>`, amount `Uint<128>`, change entry `Bytes<192>`, encryption key `Bytes<32>` | the coin, `QualifiedShieldedCoinInfo` of `Bytes<32>`, `Bytes<32>`, `Uint<128>`, `Uint<64>` |
+  | `withdraw_shielded_to_contract` | the same, recipient `ContractAddress` | the coin |
+
+  A layout belongs to the whole tag: under `midnight:account:auth:v1` the same names are other
+  challenges with other arguments, and are not checked. The tag is signed, so a withdrawal sent under
+  another name gives a signature no withdrawal circuit accepts.
+
+  **The grant scheme is closed.** These three tags are the only ones OWS signs under it, for the owner
+  and a token alike. An operation OWS holds no types of is refused, so a new one waits for an OWS that
+  knows it. That includes Passport's fourth grant withdrawal,
+  `midnight:account:grant:auth:v1:withdraw_unshielded_ct` (an unshielded withdrawal to a contract).
+
+  **MIP-0013's scheme is open,** since any contract may use it, and OWS holds the types of none of its
+  circuits. They are signed with their typing unchecked, and a token signs one only when a policy of
+  that token lists the tag in an
+  [`allowed_typed_data_domains`](03-policy-engine.md#allowed_typed_data_domains) rule. A token whose
+  policies list no such tag, or that has no policy, signs none, and no script is asked. The policy that
+  lists a tag is told the types are unchecked (`types_checked` false, below), and cuts `signed_bytes`
+  itself or denies. The owner runs no policy and needs no list.
+
+### Owner and token
+
+OWS splits what the owner and a token may sign in one place: a token needs a policy that lists the tag
+of a circuit whose types OWS does not hold. The owner's passphrase skips policies, as on any OWS
+wallet; a token runs its policies first. Rules about the key itself, its binding, its scheme and no
+export or import, bind both. Keeping an agent from asking for grants is its token's policy, which
+sees a grant request as `primary_type` `GrantRequest`, and an authorisation as the circuit or
+operation it authorises under its tag.
+
+Keeping an agent out of owner mode is not a matter of the passphrase alone.
+`ows wallet create --key jubjub` encrypts the key under the empty passphrase and ignores
+`OWS_PASSPHRASE`, as `ows wallet create` and `wallet import` do for every wallet. The signing commands
+try the empty passphrase first, so whoever can run `ows` against the vault signs as the owner, past
+every policy. `create_key_only_wallet` in the Rust library and the Node and Python bindings
+(`createKeyOnlyWallet` in Node) take a passphrase: the owner opens a wallet created with one only with
+it, and a token opens the copy in its own file.
+
+A token alone does not contain an agent either, since with the API key file it gives the key itself.
+So the agent must not be able to read the vault, nor to run `ows` on it as the owner: run it as
+another OS user, since the vault's wallet and key files are readable by their own user only. OWS then
+runs as the vault's user, and what passes the agent's requests on sets the token: an agent that chose
+the environment could leave the token out and sign as the owner.
+
+### What the policy sees
+
+Under a token the policy input is the usual `sign_typed_data` context: `primary_type`,
+`verifying_contract` (the account), `domain_name` and `raw_json`, plus `typed_data.chain_extra`,
+which the Midnight signer fills. A grant request names `GrantRequest` as `primary_type` and the
+request digest's tag as `domain_name`; its `chain_extra` is the key's public key (`public_key`) and
+the draft's members (`fields`). An authorisation names its circuit (a grant's operation) as
+`primary_type` and its tag, `<scheme>:<circuit>`, as `domain_name`, so a policy keys its rules on
+the tag; its `chain_extra` is `{"public_key", "circuit", "args", "witnesses", "types_checked",
+"signed_bytes"}`, the arguments and witness values, whether OWS checked their types, and the bytes
+they are signed as, plus the scheme's own members under their MIP names: `auth_nonce` for MIP-0013,
+`grant_id`, `issued_at` and `nonce` for a grant.
+
+All of an authorisation's values come in one form, however the request writes them: hex lowercase
+without `0x`, integers as decimal strings without leading zeros, struct fields included. `"0400000"`,
+`400000` and `"400000"` are one amount to OWS and reach the policy as `"400000"`, so a caller cannot
+mislead a script that compares text, reads a leading zero as octal or rounds a large JSON number. The
+types stay the request's own, and `raw_json` stays as the caller wrote it: a policy that reads values
+from there normalises them itself.
+
+A grant request's `fields` are not brought into that form. The request is signed as transmitted, so
+they reach the policy as the caller wrote them, and a policy that allows grant requests refuses
+values that are not in plain form (hex lowercase without `0x`, integers as decimal strings without
+leading zeros).
+
+With `types_checked` true (every grant withdrawal) a policy reads a value by its position under
+the tag: under `midnight:account:grant:auth:v1:withdraw_shielded`, `args[2]` is the amount. With
+`types_checked` false (every MIP-0013 circuit) it MUST NOT judge `args` or `witnesses` on their own: it cuts `signed_bytes`
+itself by the layout of the circuit it knows, or denies. `signed_bytes` is the hex of the arguments
+and then the witness values end to end, each at its width, integers little-endian, a point as `x ‖ y`
+little-endian; it is the same for every typing of one signature. See
+[the policy engine](03-policy-engine.md#typed_data-optional).
+
+The signing path gives a policy the tag, `args`, `types_checked` and `signed_bytes`, not a call
+record. `chain_extra.contracts` belongs to funding (see
+[Who the transaction talks to](#who-the-transaction-talks-to--chain_extracontracts)), where OWS reads
+it from the transaction itself; an authorisation's values are typed by whoever asks, so they never
+come in that shape.
+
+OWS fetches nothing and keeps nothing about the grant: whatever chain state a policy needs, its
+script reads itself, from endpoints in its own `config`, within its `timeout_ms`. A request or
+authorisation whose form, scheme, account or network is wrong never reaches a policy.
+
+Each signature the CLI makes leaves an audit record. Only the CLI writes them: a signature made
+through the Node or Python bindings or the Rust library leaves none, nor does a denial there. The
+records are `sign_grant_request` for a request (the key, the account, the digest and the expiry),
+`sign_authorisation` for an authorisation under either scheme (its circuit as `primary_type`, the
+`scheme`, the `account` and, for a grant, the `grant_id`), and under a token the API key and the
+policy's verdict, a denial with its reason.
+
+### Validation
+
+- **Reference vectors:** `ows-signer/tests/midnight_grant_vectors.rs` checks the public key, the
+  request digest, and, for each of the three withdrawals signed as a grant authorisation, that the
+  challenge is SHA-256 of the reference's preimage and that signatures from both sides verify,
+  against the TypeScript reference recipes, which were verified against the compiled account
+  contract.
+- **Authorisation challenge:** `ows-signer/src/chains/midnight_auth/tests.rs` checks the MIP-0013
+  challenge against vectors from the compiled Passport account contract's challenge circuits,
+  verifies recorded signatures over them, and covers the encoding, each scheme's members, the
+  parsing rules, the one form a policy is shown values in, verification as the circuit performs it,
+  and the re-typings of each grant withdrawal that are refused.
+- **Signer:** `ows-signer/src/chains/midnight_jubjub/tests.rs` (the key, the request recipe, the
+  draft checks and completion) and `ows-signer/src/chains/midnight_typed_data/tests.rs` (the binding
+  and both forms, a grant withdrawal among the authorisations).
+- **Wallets and paths:** `ows-lib/src/key_only_tests.rs` (creation, binding, no export or import,
+  every derived path refused), `ows-lib/src/midnight_grant_tests.rs` and
+  `ows-lib/src/midnight_auth_tests.rs` (owner and token, the policy input, denials and timeouts,
+  other accounts and networks, unbound keys).
+- **End to end:** `e2e/midnight-authorisations.sh` (below).
+
+### End-to-end on stagenet
+
+`e2e/midnight-authorisations.sh` has OWS sign under both schemes and the contracts decide. A small
+dapp harness (`e2e/authorisations/`) deploys them, proves each call with OWS's signature and submits
+it. Part A gates a contract of our own (`contracts/gated.compact`) by MIP-0013; part B withdraws under
+an MIP-0033 grant on Passport's account contract. In each, the owner or a token signs a call that
+lands, and the rest are refused: by the token's policy (`e2e/authorisations/policy.py`, a test
+fixture), by OWS, or by the contract's circuit. The refusals include both ways to hide an amount by
+re-typing it: the policy catches it in `signed_bytes` for a circuit OWS does not know, and OWS catches
+it itself for a grant withdrawal.
+
+```sh
+WALLET=<funded wallet> PASSPORT=<checkout> AUTO=1 e2e/midnight-authorisations.sh   # midnight:stagenet
+```
+
+`WALLET` pays the DUST fees (or `SPONSOR_URL`, a service that does); the wallets, policy and tokens
+under test are made in a throwaway OWS home. `PASSPORT` is a checkout of
+`github.com/midnightntwrk/passport` at `579ac9c4` (`spec_version` 5) or `630e9331` (2): its account
+contract is Apache-2.0 and is compiled from there, not copied into this repository. Without `PASSPORT`
+only part A runs. Part B needs a proof server that proves ZKIR 3.1 (9.0.0-rc.8). The header of the
+script lists the rest (`PARTS`, `PROOF_SERVER_URL`, `OWS`, `RUN_DIR`).
+
 ## API keys (`ows key create`)
 
 **Purpose:** mint an API token (`ows_key_…`) that an autonomous agent uses in place of the

@@ -1,6 +1,12 @@
 pub mod error;
+#[cfg(test)]
+mod key_only_tests;
 pub mod key_ops;
 pub mod key_store;
+#[cfg(test)]
+mod midnight_auth_tests;
+#[cfg(test)]
+mod midnight_grant_tests;
 pub mod migrate;
 pub mod nano_rpc;
 pub mod near_rpc;

@@ -1,5 +1,5 @@
-use ows_core::ChainType;
-use ows_signer::SignOutput;
+use ows_core::{ChainType, KeyCurve};
+use ows_signer::{SignOutput, TypedDataSignature};
 use serde::{Deserialize, Serialize};
 
 use crate::error::OwsLibError;
@@ -19,6 +19,29 @@ pub struct WalletInfo {
     pub name: String,
     pub accounts: Vec<AccountInfo>,
     pub created_at: String,
+    /// The one key of a key-only wallet, which has no accounts; `None` for a wallet derived from a
+    /// mnemonic or imported keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyOnlyInfo>,
+}
+
+/// A key-only wallet's key as anyone listing wallets reads it, without a credential, as they read
+/// a wallet's addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyOnlyInfo {
+    pub curve: KeyCurve,
+    /// The public key in its curve's wire form, as lowercase hex (JubJub: `x ‖ y`, 128 digits).
+    pub public_key: String,
+    /// The key's short fingerprint (JubJub: `3f9a 07c2 … e41b c21e`).
+    pub fingerprint: String,
+    /// The `<chain>:<network>:<address>` the key was made for, as given when it was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// The domains the key signs typed data under, as the specifications that define them name
+    /// them (a bound Midnight JubJub key: `midnight:account:grant:request:v1`, …), as its bound
+    /// chain's signer reports them. Empty when it signs none, as an unbound key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signs: Vec<String>,
 }
 
 /// Result from a signing operation.
@@ -38,6 +61,11 @@ pub struct SignResult {
     /// or claim). Said outright so the caller need not compare bytes to find out; left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passed_through: bool,
+    /// The typed data as it was signed, in the form the chain transmits it, when the chain's
+    /// signer completed it before signing rather than signing the caller's typed data as given.
+    /// `None` for every other signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_data: Option<String>,
 }
 
 /// Byte length of a Midnight message signature's x-only BIP-340 public key prefix.
@@ -91,6 +119,7 @@ impl SignResult {
             recovery_id,
             transaction: None,
             passed_through: false,
+            signed_data: None,
         }
     }
 
@@ -101,7 +130,20 @@ impl SignResult {
             recovery_id: None,
             transaction: None,
             passed_through: false,
+            signed_data: None,
         })
+    }
+
+    /// A typed-data signature: hex of the bare signature, and the typed data as signed when the
+    /// chain's signer completed it.
+    pub fn typed_data(signed: TypedDataSignature) -> Self {
+        Self {
+            signature: hex::encode(&signed.output.signature),
+            recovery_id: signed.output.recovery_id,
+            transaction: None,
+            passed_through: false,
+            signed_data: signed.signed_data,
+        }
     }
 }
 
@@ -204,6 +246,7 @@ mod tests {
             recovery_id: None,
             transaction: Some("00".into()),
             passed_through: true,
+            signed_data: None,
         };
         let json = serde_json::to_value(&passed).unwrap();
         assert_eq!(json["passed_through"], true, "{json}");

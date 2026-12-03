@@ -65,7 +65,7 @@ interface SignMessageRequest {
   chainId: ChainId;
   message: string | Uint8Array;
   encoding?: "utf8" | "hex";
-  typedData?: TypedData;               // EIP-712 typed data (EVM only)
+  typedData?: TypedData;               // Typed data in the chain's form (EIP-712 on EVM; see signTypedData)
 }
 
 interface SignMessageResult {
@@ -89,8 +89,8 @@ Signs EIP-712 typed structured data. This is a dedicated operation separate from
 ```typescript
 interface SignTypedDataRequest {
   walletId: WalletId;
-  chainId: ChainId;                    // Must be an EVM chain
-  typedDataJson: string;               // JSON string of EIP-712 typed data
+  chainId: ChainId;                    // A chain whose signer has a typed-data form (EVM, Midnight)
+  typedDataJson: string;               // JSON string of the chain's typed data (EIP-712 on EVM)
 }
 ```
 
@@ -114,7 +114,9 @@ The `typedDataJson` field must be a JSON string containing the standard EIP-712 
 }
 ```
 
-Returns a `SignMessageResult` with the signature and recovery ID. Only supported for EVM chains.
+Returns a `SignMessageResult` with the signature and recovery ID.
+
+The chain's signer defines its typed-data form, and a chain without one refuses. EVM chains sign EIP-712 as above. Midnight signs MIP-0033's grant request drafts and in-circuit authorisation requests under two schemes, MIP-0013's and MIP-0033's grant scheme (a grant withdrawal), and only with a key-only JubJub wallet bound to the account they name; a grant request's result also carries the completed request it signed. See [Midnight](midnight.md#key-only-jubjub-wallets-and-mip-0033-grants).
 
 ### `signHash(request: SignHashRequest): Promise<SignMessageResult>`
 

@@ -213,8 +213,9 @@ Deletion:
 1. Verifies the wallet exists
 2. Prompts for confirmation (unless `--confirm` is passed)
 3. Securely overwrites the wallet file with random bytes before unlinking (to prevent recovery from disk)
-4. Removes the wallet ID from the `wallet_ids` array of all API keys that reference it
-5. Logs the deletion to the audit log
+4. Logs the deletion to the audit log
+
+Deleting a wallet leaves the API keys made for it: each key file keeps its own copy of the wallet's secret, encrypted under that key's token, until the key is revoked. OWS signs nothing with such a key once the wallet is gone, but whoever has the file and its token can decrypt the copy. Revoke those keys too (`ows key revoke`).
 
 ## Key Rotation
 

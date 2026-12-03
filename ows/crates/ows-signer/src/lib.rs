@@ -5,6 +5,7 @@ pub mod curve;
 pub mod eip712;
 pub mod hd;
 pub mod key_cache;
+pub mod key_only;
 pub mod mnemonic;
 pub mod process_hardening;
 pub mod rlp;
@@ -19,7 +20,7 @@ pub use crypto::{
 pub use curve::Curve;
 pub use hd::{DerivedKey, HdDeriver};
 pub use mnemonic::{Mnemonic, MnemonicStrength};
-pub use traits::{ChainSigner, SignOutput, SignerError};
+pub use traits::{ChainSigner, SignOutput, SignerError, TypedDataSignature};
 pub use zeroizing::SecretBytes;
 
 use key_cache::KeyCache;

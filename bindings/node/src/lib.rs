@@ -18,6 +18,23 @@ pub struct AccountInfo {
     pub derivation_path: String,
 }
 
+/// The one key of a key-only wallet, as anyone listing wallets reads it.
+#[napi(object)]
+pub struct KeyOnlyInfo {
+    /// The key's curve (`jubjub`).
+    pub curve: String,
+    /// The public key in its curve's wire form, as lowercase hex (JubJub: `x ‖ y`, 128 digits).
+    pub public_key: String,
+    /// The key's short fingerprint.
+    pub fingerprint: String,
+    /// The `<chain>:<network>:<address>` the key was made for, as given when it was created.
+    pub bind: Option<String>,
+    /// The domains the key signs typed data under, as the specifications that define them name
+    /// them (a bound Midnight key: `midnight:account:grant:request:v1`, …); empty when it signs
+    /// none.
+    pub signs: Vec<String>,
+}
+
 /// Wallet information returned by create/import/list/get operations.
 #[napi(object)]
 pub struct WalletInfo {
@@ -25,6 +42,8 @@ pub struct WalletInfo {
     pub name: String,
     pub accounts: Vec<AccountInfo>,
     pub created_at: String,
+    /// The key of a key-only wallet, which has no accounts; `undefined` for any other wallet.
+    pub key: Option<KeyOnlyInfo>,
 }
 
 impl From<ows_lib::WalletInfo> for WalletInfo {
@@ -42,6 +61,13 @@ impl From<ows_lib::WalletInfo> for WalletInfo {
                 })
                 .collect(),
             created_at: w.created_at,
+            key: w.key.map(|k| KeyOnlyInfo {
+                curve: k.curve.to_string(),
+                public_key: k.public_key,
+                fingerprint: k.fingerprint,
+                bind: k.bind,
+                signs: k.signs,
+            }),
         }
     }
 }
@@ -55,6 +81,25 @@ pub struct SignResult {
     /// complete broadcastable artifact at sign time (Midnight). `None`/`undefined` for every
     /// other chain and for message/hash/typed-data/authorization signing.
     pub transaction: Option<String>,
+    /// The wallet handed a sponsored Midnight transaction back as it came: it added nothing and
+    /// did not sign, so `signature` is empty and `transaction` is the caller's own, sealed.
+    pub passed_through: bool,
+    /// The typed data as it was signed, when the chain's signer completed it before signing (a
+    /// Midnight grant request: OWS fills its key, times and nonce). The signature covers these
+    /// bytes, not the caller's draft. `undefined` for every other signature.
+    pub signed_data: Option<String>,
+}
+
+impl From<ows_lib::SignResult> for SignResult {
+    fn from(r: ows_lib::SignResult) -> Self {
+        SignResult {
+            signature: r.signature,
+            recovery_id: r.recovery_id.map(u32::from),
+            transaction: r.transaction,
+            passed_through: r.passed_through,
+            signed_data: r.signed_data,
+        }
+    }
 }
 
 /// Result from a sign-and-send operation.
@@ -86,6 +131,35 @@ pub fn create_wallet(
     ows_lib::create_wallet(
         &name,
         words,
+        passphrase.as_deref(),
+        vault_path(vault_path_opt).as_deref(),
+    )
+    .map(WalletInfo::from)
+    .map_err(map_err)
+}
+
+/// Create a key-only wallet: one random key on `curve` (`jubjub`), no mnemonic and no accounts,
+/// never exportable. `bind`, the `<chain>:<network>:<address>` the key is made for, is stored with
+/// it; a Midnight key signs only for the account and network it is bound to. `scheme` is the one
+/// signing scheme the key is made for: on Midnight `midnight:account:grant:auth:v1`, the default, or
+/// `midnight:account:auth:v1`.
+#[napi]
+pub fn create_key_only_wallet(
+    name: String,
+    curve: String,
+    bind: String,
+    passphrase: Option<String>,
+    vault_path_opt: Option<String>,
+    scheme: Option<String>,
+) -> Result<WalletInfo> {
+    let curve = curve
+        .parse::<ows_core::KeyCurve>()
+        .map_err(napi::Error::from_reason)?;
+    ows_lib::create_key_only_wallet(
+        &name,
+        curve,
+        &bind,
+        scheme.as_deref(),
         passphrase.as_deref(),
         vault_path(vault_path_opt).as_deref(),
     )
@@ -216,11 +290,7 @@ pub fn sign_transaction(
         index,
         vault_path(vault_path_opt).as_deref(),
     )
-    .map(|r| SignResult {
-        signature: r.signature,
-        recovery_id: r.recovery_id.map(|v| v as u32),
-        transaction: r.transaction,
-    })
+    .map(SignResult::from)
     .map_err(map_err)
 }
 
@@ -246,15 +316,14 @@ pub fn sign_message(
         address.as_deref(),
         vault_path(vault_path_opt).as_deref(),
     )
-    .map(|r| SignResult {
-        signature: r.signature,
-        recovery_id: r.recovery_id.map(|v| v as u32),
-        transaction: r.transaction,
-    })
+    .map(SignResult::from)
     .map_err(map_err)
 }
 
-/// Sign EIP-712 typed structured data (EVM only). Returns hex-encoded signature.
+/// Sign typed structured data: EIP-712 on EVM chains; on Midnight a grant request or an
+/// authorisation (MIP-0013, or a grant withdrawal under MIP-0033's grant scheme) with a bound
+/// key-only wallet. A grant request comes
+/// back completed in `signed_data`, the bytes the signature covers.
 #[napi]
 pub fn sign_typed_data(
     wallet: String,
@@ -274,11 +343,7 @@ pub fn sign_typed_data(
         address.as_deref(),
         vault_path(vault_path_opt).as_deref(),
     )
-    .map(|r| SignResult {
-        signature: r.signature,
-        recovery_id: r.recovery_id.map(|v| v as u32),
-        transaction: r.transaction,
-    })
+    .map(SignResult::from)
     .map_err(map_err)
 }
 
@@ -300,11 +365,7 @@ pub fn sign_hash(
         index,
         vault_path(vault_path_opt).as_deref(),
     )
-    .map(|r| SignResult {
-        signature: r.signature,
-        recovery_id: r.recovery_id.map(|v| v as u32),
-        transaction: r.transaction,
-    })
+    .map(SignResult::from)
     .map_err(map_err)
 }
 
@@ -328,11 +389,7 @@ pub fn sign_authorization(
         index,
         vault_path(vault_path_opt).as_deref(),
     )
-    .map(|r| SignResult {
-        signature: r.signature,
-        recovery_id: r.recovery_id.map(|v| v as u32),
-        transaction: r.transaction,
-    })
+    .map(SignResult::from)
     .map_err(map_err)
 }
 
@@ -363,11 +420,7 @@ pub fn sign_nep413_message(
         index,
         vault_path(vault_path_opt).as_deref(),
     )
-    .map(|r| SignResult {
-        signature: r.signature,
-        recovery_id: r.recovery_id.map(|v| v as u32),
-        transaction: r.transaction,
-    })
+    .map(SignResult::from)
     .map_err(map_err)
 }
 

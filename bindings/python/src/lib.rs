@@ -43,6 +43,36 @@ fn create_wallet(
     Python::with_gil(|py| wallet_info_to_dict(py, &info))
 }
 
+/// Create a key-only wallet: one random key on `curve` (`jubjub`), no mnemonic and no accounts,
+/// never exportable. `bind`, the `<chain>:<network>:<address>` the key is made for, is stored with
+/// it; a Midnight key signs only for the account and network it is bound to. `scheme` is the one
+/// signing scheme the key is made for: on Midnight `midnight:account:grant:auth:v1`, the default, or
+/// `midnight:account:auth:v1`.
+#[pyfunction]
+#[pyo3(signature = (name, curve, bind, passphrase=None, vault_path_opt=None, scheme=None))]
+fn create_key_only_wallet(
+    name: &str,
+    curve: &str,
+    bind: &str,
+    passphrase: Option<&str>,
+    vault_path_opt: Option<String>,
+    scheme: Option<&str>,
+) -> PyResult<PyObject> {
+    let curve = curve
+        .parse::<ows_core::KeyCurve>()
+        .map_err(PyRuntimeError::new_err)?;
+    let info = ows_lib::create_key_only_wallet(
+        name,
+        curve,
+        bind,
+        scheme,
+        passphrase,
+        vault_path(vault_path_opt).as_deref(),
+    )
+    .map_err(map_err)?;
+    Python::with_gil(|py| wallet_info_to_dict(py, &info))
+}
+
 /// Import a wallet from a mnemonic phrase (derives addresses for all chains).
 #[pyfunction]
 #[pyo3(signature = (name, mnemonic, passphrase=None, index=None, vault_path_opt=None))]
@@ -168,14 +198,7 @@ fn sign_transaction(
     )
     .map_err(map_err)?;
 
-    Python::with_gil(|py| {
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("signature", &result.signature)?;
-        dict.set_item("recovery_id", result.recovery_id)?;
-        // Populated only for Midnight (the sealed, submit-ready transaction); None otherwise.
-        dict.set_item("transaction", result.transaction.as_deref())?;
-        Ok(dict.unbind().into())
-    })
+    Python::with_gil(|py| sign_result_to_dict(py, &result))
 }
 
 /// Sign a message.
@@ -203,17 +226,13 @@ fn sign_message(
     )
     .map_err(map_err)?;
 
-    Python::with_gil(|py| {
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("signature", &result.signature)?;
-        dict.set_item("recovery_id", result.recovery_id)?;
-        // Populated only for Midnight (the sealed, submit-ready transaction); None otherwise.
-        dict.set_item("transaction", result.transaction.as_deref())?;
-        Ok(dict.unbind().into())
-    })
+    Python::with_gil(|py| sign_result_to_dict(py, &result))
 }
 
-/// Sign EIP-712 typed structured data (EVM only).
+/// Sign typed structured data: EIP-712 on EVM chains; on Midnight a grant request or an
+/// authorisation (MIP-0013, or a grant withdrawal under MIP-0033's grant scheme) with a bound
+/// key-only wallet. A grant request comes
+/// back completed in `signed_data`, the bytes the signature covers.
 #[pyfunction]
 #[pyo3(signature = (wallet, chain, typed_data_json, passphrase=None, index=None, vault_path_opt=None, address=None))]
 fn sign_typed_data(
@@ -236,14 +255,7 @@ fn sign_typed_data(
     )
     .map_err(map_err)?;
 
-    Python::with_gil(|py| {
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("signature", &result.signature)?;
-        dict.set_item("recovery_id", result.recovery_id)?;
-        // Populated only for Midnight (the sealed, submit-ready transaction); None otherwise.
-        dict.set_item("transaction", result.transaction.as_deref())?;
-        Ok(dict.unbind().into())
-    })
+    Python::with_gil(|py| sign_result_to_dict(py, &result))
 }
 
 /// Sign a raw 32-byte hash on a secp256k1-backed chain.
@@ -267,14 +279,7 @@ fn sign_hash(
     )
     .map_err(map_err)?;
 
-    Python::with_gil(|py| {
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("signature", &result.signature)?;
-        dict.set_item("recovery_id", result.recovery_id)?;
-        // Populated only for Midnight (the sealed, submit-ready transaction); None otherwise.
-        dict.set_item("transaction", result.transaction.as_deref())?;
-        Ok(dict.unbind().into())
-    })
+    Python::with_gil(|py| sign_result_to_dict(py, &result))
 }
 
 /// Sign an EIP-7702 authorization tuple.
@@ -300,14 +305,7 @@ fn sign_authorization(
     )
     .map_err(map_err)?;
 
-    Python::with_gil(|py| {
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("signature", &result.signature)?;
-        dict.set_item("recovery_id", result.recovery_id)?;
-        // Populated only for Midnight (the sealed, submit-ready transaction); None otherwise.
-        dict.set_item("transaction", result.transaction.as_deref())?;
-        Ok(dict.unbind().into())
-    })
+    Python::with_gil(|py| sign_result_to_dict(py, &result))
 }
 
 /// Sign a NEAR NEP-413 off-chain message.
@@ -340,13 +338,7 @@ fn sign_nep413_message(
     )
     .map_err(map_err)?;
 
-    Python::with_gil(|py| {
-        let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("signature", &result.signature)?;
-        dict.set_item("recovery_id", result.recovery_id)?;
-        dict.set_item("transaction", result.transaction.as_deref())?;
-        Ok(dict.unbind().into())
-    })
+    Python::with_gil(|py| sign_result_to_dict(py, &result))
 }
 
 /// Sign and broadcast a transaction.
@@ -523,7 +515,37 @@ fn wallet_info_to_dict_inner<'py>(
     dict.set_item("accounts", accounts_list)?;
 
     dict.set_item("created_at", &info.created_at)?;
+
+    // The key of a key-only wallet, which has no accounts; None for any other wallet.
+    let key = match &info.key {
+        Some(k) => {
+            let key_dict = pyo3::types::PyDict::new(py);
+            key_dict.set_item("curve", k.curve.to_string())?;
+            key_dict.set_item("public_key", &k.public_key)?;
+            key_dict.set_item("fingerprint", &k.fingerprint)?;
+            key_dict.set_item("bind", k.bind.as_deref())?;
+            // The domains the key signs typed data under, as their specifications name them.
+            key_dict.set_item("signs", &k.signs)?;
+            Some(key_dict)
+        }
+        None => None,
+    };
+    dict.set_item("key", key)?;
     Ok(dict)
+}
+
+fn sign_result_to_dict(py: Python<'_>, result: &ows_lib::SignResult) -> PyResult<PyObject> {
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("signature", &result.signature)?;
+    dict.set_item("recovery_id", result.recovery_id)?;
+    // Populated only for Midnight (the sealed, submit-ready transaction); None otherwise.
+    dict.set_item("transaction", result.transaction.as_deref())?;
+    // A sponsored Midnight transaction handed back as it came: nothing added, nothing signed.
+    dict.set_item("passed_through", result.passed_through)?;
+    // The typed data as signed, when the chain's signer completed it first (a Midnight grant
+    // request); the signature covers these bytes, not the caller's draft. None otherwise.
+    dict.set_item("signed_data", result.signed_data.as_deref())?;
+    Ok(dict.unbind().into())
 }
 
 /// Python module definition.
@@ -532,6 +554,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_mnemonic, m)?)?;
     m.add_function(wrap_pyfunction!(derive_address, m)?)?;
     m.add_function(wrap_pyfunction!(create_wallet, m)?)?;
+    m.add_function(wrap_pyfunction!(create_key_only_wallet, m)?)?;
     m.add_function(wrap_pyfunction!(import_wallet_mnemonic, m)?)?;
     m.add_function(wrap_pyfunction!(import_wallet_private_key, m)?)?;
     m.add_function(wrap_pyfunction!(list_wallets, m)?)?;

@@ -1,5 +1,6 @@
 """Tests for ows Python bindings."""
 
+import base64
 import copy
 import json
 import tempfile
@@ -137,6 +138,91 @@ def test_sign_message(vault_dir):
         "msg-signer", "evm", "hello world", vault_path_opt=vault_dir
     )
     assert len(result["signature"]) > 0
+
+
+def test_key_only_wallet_signs_a_grant_request_and_returns_what_it_signed(vault_dir):
+    # OWS completes a grant request before signing it (its key, times and nonce), so the
+    # signature is of no use without signed_data, the bytes it covers.
+    account = "11" * 32
+    bind = f"midnight:stagenet:{account}"
+    wallet = ows.create_key_only_wallet("grant-key", "jubjub", bind, vault_path_opt=vault_dir)
+    assert wallet["accounts"] == []
+    key = wallet["key"]
+    assert key["curve"] == "jubjub"
+    assert len(key["public_key"]) == 128
+    assert key["fingerprint"]
+    assert key["bind"] == bind
+    # What the key signs, as the MIPs name the domains: read before asking it to sign.
+    assert key["signs"] == [
+        "midnight:account:grant:request:v1",
+        "midnight:account:grant:auth:v1",
+    ]
+    assert ows.get_wallet("grant-key", vault_path_opt=vault_dir)["key"] == key
+    # A key bound to nothing would sign nothing, so there is none without a binding.
+    with pytest.raises(TypeError):
+        ows.create_key_only_wallet("unbound", "jubjub", vault_path_opt=vault_dir)
+    with pytest.raises(RuntimeError, match="signs nothing with a key-only wallet"):
+        ows.create_key_only_wallet("evm", "jubjub", "eip155:1:0x" + "ab" * 20, vault_path_opt=vault_dir)
+    assert ows.create_wallet("plain", vault_path_opt=vault_dir)["key"] is None
+    with pytest.raises(RuntimeError, match="unknown key curve"):
+        ows.create_key_only_wallet("other", "ed25519", bind, vault_path_opt=vault_dir)
+
+    draft = {
+        "chain": "midnight:stagenet",
+        "aud": "https://authoriser.example",
+        "client_id": "self:treasury-agent",
+        "account": account,
+        "grants": [{
+            "slot": 0,
+            "scope": ["midnight:account:read", "midnight:account:withdraw_shielded"],
+            "bounds": {
+                "color": "44" * 32, "per_call_cap": "500000", "cap": "2000000",
+                "max_coin_value": "2000000", "expires_at": 1798200000,
+                "recipient": {"kind": "zswap", "value": "33" * 32},
+            },
+        }],
+        "read_pk": "55" * 32,
+    }
+    signed = ows.sign_typed_data(
+        "grant-key", "midnight:stagenet", json.dumps(draft), vault_path_opt=vault_dir
+    )
+    assert len(signed["signature"]) == 192
+    assert signed["passed_through"] is False
+    text = signed["signed_data"]
+    request = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+    assert request["account"] == account
+    assert request["grantee"] == {"scheme": "schnorr_jubjub", "pk": key["public_key"]}
+    assert request["exp"] - request["iat"] == 600
+    assert len(request["nonce"]) == 64
+
+    # A MIP-0013 authorisation is signed as given: nothing is completed, so nothing comes back
+    # beside the signature, which the caller splits into fields with the wallet's public key.
+    auth = {
+        "scheme": "midnight:account:auth:v1",
+        "account": account,
+        "circuit": "set_note",
+        "args": [{"type": "Uint<64>", "value": "5"}],
+        "witnesses": [{"type": "Bytes<32>", "value": "66" * 32}],
+        "authNonce": "0",
+    }
+    # A key signs under the one scheme it was made for, so this takes a key made for MIP-0013.
+    with pytest.raises(RuntimeError, match="`scheme`: expected midnight:account:grant:auth:v1"):
+        ows.sign_typed_data(
+            "grant-key", "midnight:stagenet", json.dumps(auth), vault_path_opt=vault_dir
+        )
+    contract = ows.create_key_only_wallet(
+        "contract-key", "jubjub", bind, vault_path_opt=vault_dir, scheme="midnight:account:auth:v1"
+    )
+    assert contract["key"]["signs"] == ["midnight:account:auth:v1"]
+    with pytest.raises(RuntimeError, match="a scheme Midnight does not sign"):
+        ows.create_key_only_wallet(
+            "k1", "jubjub", bind, vault_path_opt=vault_dir, scheme="midnight:account:auth:k1:v1"
+        )
+    authorised = ows.sign_typed_data(
+        "contract-key", "midnight:stagenet", json.dumps(auth), vault_path_opt=vault_dir
+    )
+    assert len(authorised["signature"]) == 208
+    assert authorised["signed_data"] is None
 
 
 def test_sign_hash_and_authorization_owner_mode(vault_dir):

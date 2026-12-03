@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ows_core::{ApiKeyFile, EncryptedWallet, OwsError, PolicyRequestType};
-use ows_signer::{
-    decrypt, eip712, encrypt_with_hkdf, signer_for_chain, ChainSigner, CryptoEnvelope, SecretBytes,
-};
+use ows_signer::{decrypt, encrypt_with_hkdf, signer_for_chain, CryptoEnvelope, SecretBytes};
 
 use crate::error::OwsLibError;
 use crate::key_store;
@@ -142,6 +140,7 @@ pub fn sign_with_api_key(
         recovery_id: output.recovery_id,
         transaction,
         passed_through: signable_tx.passed_through,
+        signed_data: None,
     })
 }
 
@@ -226,6 +225,7 @@ pub fn sign_nep413_message_with_api_key(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
@@ -266,14 +266,15 @@ pub fn sign_hash_with_api_key(
         recovery_id: output.recovery_id,
         transaction: None,
         passed_through: false,
+        signed_data: None,
     })
 }
 
-/// Sign EIP-712 typed data using an API token (agent mode).
+/// Sign typed data using an API token (agent mode).
 ///
-/// EVM-only. Parses the typed data JSON before policy evaluation so that
-/// the structured `TypedDataContext` is available to declarative rules and
-/// executable policies.
+/// The chain's signer checks the typed data and describes it before policy evaluation, so the
+/// structured `TypedDataContext` is available to declarative rules and executable policies; a
+/// chain whose signer has no typed-data form refuses here.
 pub fn sign_typed_data_with_api_key(
     token: &str,
     wallet_name_or_id: &str,
@@ -283,8 +284,8 @@ pub fn sign_typed_data_with_api_key(
     address: Option<&str>,
     vault_path: Option<&Path>,
 ) -> Result<crate::types::SignResult, OwsLibError> {
-    // 1. EVM-only gate — cheapest check first
-    if chain.chain_type != ows_core::ChainType::Evm {
+    // 1. Typed-data gate — cheapest check first
+    if !crate::ops::signs_typed_data(chain) {
         return Err(OwsLibError::InvalidInput(
             "EIP-712 typed data signing is only supported for EVM chains".into(),
         ));
@@ -292,13 +293,17 @@ pub fn sign_typed_data_with_api_key(
 
     // 2. Token lookup + expiry + wallet scope
     let (key_file, wallet) = load_authorized_wallet(token, wallet_name_or_id, vault_path)?;
+    let key_type = wallet.key_type.clone();
 
-    // 3. Parse typed data early — validates JSON and extracts domain fields
-    let parsed = eip712::parse_typed_data(typed_data_json)?;
+    // 3. The chain's signer checks the typed data and builds its TypedDataContext (no
+    //    TransactionContext — typed data is not a transaction)
+    let signer = signer_for_chain(chain)?;
+    let typed_data_ctx = signer.typed_data_context(chain, &key_type, typed_data_json)?;
+    crate::ops::refuse_account_selectors(&wallet, index, address)?;
 
     // 3b. Validate domain.chainId matches the requested chain (if present)
     // Prevents bypassing AllowedChains by submitting typed data with a different chainId
-    if let Some(domain_chain_id) = parsed.domain.get("chainId").and_then(parse_domain_chain_id) {
+    if let Some(domain_chain_id) = typed_data_ctx.domain_chain_id {
         let expected_chain_id = chain
             .evm_chain_id_u64()
             .map_err(OwsLibError::InvalidInput)?;
@@ -310,52 +315,44 @@ pub fn sign_typed_data_with_api_key(
         }
     }
 
-    // 4. Build TypedDataContext (no TransactionContext — typed data is not a transaction)
-    let typed_data_ctx = ows_core::policy::TypedDataContext {
-        verifying_contract: parsed
-            .domain
-            .get("verifyingContract")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        domain_chain_id: parsed.domain.get("chainId").and_then(parse_domain_chain_id),
-        primary_type: parsed.primary_type.clone(),
-        domain_name: parsed
-            .domain
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        domain_version: parsed
-            .domain
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        raw_json: typed_data_json.to_string(),
+    // 4. Evaluate policies, then release the key: a key-only wallet's own key, which its chain's
+    //    signer takes, or the key derived for the chain
+    let key = match &key_type {
+        ows_core::KeyType::KeyOnly(_) => {
+            if signer.typed_data_needs_listing(&typed_data_ctx) {
+                require_listed_domain(&key_file, &typed_data_ctx, vault_path)?;
+            }
+            enforce_policies(
+                &key_file,
+                &wallet.id,
+                chain,
+                PolicyRequestType::SignTypedData,
+                None,
+                Some(typed_data_ctx),
+                vault_path,
+            )?;
+            decrypt_wallet_secret(&key_file, &wallet, token)?
+        }
+        ows_core::KeyType::Mnemonic | ows_core::KeyType::PrivateKey => {
+            enforce_policies_and_decrypt_key(
+                token,
+                key_file,
+                wallet,
+                chain,
+                PolicyRequestType::SignTypedData,
+                None,
+                Some(typed_data_ctx),
+                index,
+                vault_path,
+            )?
+            .0
+        }
     };
 
-    // 5. Evaluate policies
-    let (key, _) = enforce_policies_and_decrypt_key(
-        token,
-        key_file,
-        wallet,
-        chain,
-        PolicyRequestType::SignTypedData,
-        None,
-        Some(typed_data_ctx),
-        index,
-        vault_path,
-    )?;
-
-    // 6. Sign
-    let evm_signer = ows_signer::chains::EvmSigner;
-    evm_signer.verify_sign_message_address(key.expose(), address)?;
-    let output = evm_signer.sign_typed_data(key.expose(), typed_data_json)?;
-
-    Ok(crate::types::SignResult {
-        signature: hex::encode(&output.signature),
-        recovery_id: output.recovery_id,
-        transaction: None,
-        passed_through: false,
-    })
+    // 5. Sign
+    signer.verify_sign_message_address(key.expose(), address)?;
+    let signed = signer.sign_typed_data(&key_type, key.expose(), typed_data_json)?;
+    Ok(crate::types::SignResult::typed_data(signed))
 }
 
 /// Token → key file lookup, expiry check, wallet load + scope check.
@@ -398,6 +395,8 @@ pub fn enforce_policies_and_decrypt_key(
     index: Option<u32>,
     vault_path: Option<&Path>,
 ) -> Result<(SecretBytes, ApiKeyFile), OwsLibError> {
+    // A key-only wallet has no key derived per chain to release, so no policy is asked.
+    crate::ops::refuse_key_only(&wallet)?;
     enforce_policies(
         &key_file,
         &wallet.id,
@@ -409,6 +408,28 @@ pub fn enforce_policies_and_decrypt_key(
     )?;
     let key = decrypt_key_from_api_key(&key_file, &wallet, token, chain.chain_type, index)?;
     Ok((key, key_file))
+}
+
+/// Deny typed data whose types OWS has not checked unless a policy on the key lists its domain. The
+/// values such a request shows are the caller's reading of the bytes it signs, so a token signs it
+/// only where the owner named the domain, and a token without a policy signs none.
+fn require_listed_domain(
+    key_file: &ApiKeyFile,
+    typed_data: &ows_core::policy::TypedDataContext,
+    vault_path: Option<&Path>,
+) -> Result<(), OwsLibError> {
+    let policies = load_policies_for_key(key_file, vault_path)?;
+    let domain = typed_data.domain_name.as_deref().unwrap_or_default();
+    if policy_engine::lists_typed_data_domain(&policies, domain) {
+        return Ok(());
+    }
+    Err(OwsLibError::Core(OwsError::PolicyDenied {
+        policy_id: String::new(),
+        reason:
+            "OWS cannot check the types of this circuit's values: a token signs it only when one \
+                 of its policies lists its tag in allowed_typed_data_domains"
+                .into(),
+    }))
 }
 
 /// Run every policy on the key over the request, as [`enforce_policies_and_decrypt_key`] does before
@@ -525,14 +546,6 @@ pub(crate) fn enforce_effect_policies(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Parse a serde_json Value as a u64 chain ID.
-/// Handles both string ("8453") and number (8453) representations.
-fn parse_domain_chain_id(v: &serde_json::Value) -> Option<u64> {
-    v.as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| v.as_u64())
-}
-
 fn noop_spending_context(date: &str) -> ows_core::policy::SpendingContext {
     ows_core::policy::SpendingContext {
         daily_total: "0".to_string(),
@@ -625,6 +638,22 @@ fn decrypt_key_from_api_key(
     crate::ops::secret_to_signing_key(&secret, &wallet.key_type, chain_type, index)
 }
 
+/// The token's copy of a key-only wallet's own key, as the wallet holds it: nothing is derived.
+fn decrypt_wallet_secret(
+    key_file: &ApiKeyFile,
+    wallet: &EncryptedWallet,
+    token: &str,
+) -> Result<SecretBytes, OwsLibError> {
+    let envelope_value = key_file.wallet_secrets.get(&wallet.id).ok_or_else(|| {
+        OwsLibError::InvalidInput(format!(
+            "API key has no encrypted secret for wallet {}",
+            wallet.id
+        ))
+    })?;
+    let envelope: CryptoEnvelope = serde_json::from_value(envelope_value.clone())?;
+    Ok(decrypt(&envelope, token)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +694,7 @@ mod tests {
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -895,6 +925,7 @@ mod tests {
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
@@ -1239,6 +1270,7 @@ mod tests {
             ],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -1311,6 +1343,19 @@ mod tests {
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(err_msg.contains("EVM"));
+
+        // Refused before the token is looked up.
+        let err = sign_typed_data_with_api_key(
+            "ows_key_no-such-token",
+            "test-wallet",
+            &chain,
+            &test_typed_data_json(),
+            None,
+            None,
+            Some(&vault),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), err_msg);
     }
 
     #[test]
@@ -1554,6 +1599,7 @@ typed_data = payload.get("typed_data") or {{}}
 
 if (typed_data.get("raw_json") == {typed_data_json:?}
         and "transaction" not in payload
+        and "chain_extra" not in typed_data
         and payload.get("request_type") == "sign_typed_data"):
     print('{{"allow": true}}')
 else:
@@ -1572,6 +1618,7 @@ else:
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
@@ -1644,6 +1691,7 @@ else:
             rules: vec![],
             executable: Some(script.display().to_string()),
             config: None,
+            timeout_ms: None,
             action: ows_core::PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
@@ -1738,6 +1786,7 @@ verdict(total <= CAP, "summed movement %d (cap CAP)" % total)
             rules: vec![],
             executable: Some(script.to_str().unwrap().to_string()),
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(vault)).unwrap();
@@ -1922,6 +1971,7 @@ verdict(total <= CAP, "summed movement %d (cap CAP)" % total)
             }],
             executable: None,
             config: None,
+            timeout_ms: None,
             action: PolicyAction::Deny,
         };
         policy_store::save_policy(&policy, Some(&vault)).unwrap();
