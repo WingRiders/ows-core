@@ -83,6 +83,7 @@ mod tests {
                 curve: KeyCurve::Jubjub,
                 public_key: "ab".repeat(64),
                 bind: Some(format!("{}:{}", chain.chain_id, "11".repeat(32))),
+                scheme: None,
             });
             let checked = signer_for_chain(&chain)
                 .unwrap()

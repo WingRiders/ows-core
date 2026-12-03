@@ -18,12 +18,24 @@ const TEXT: &str = "Zqmarker";
 const NUMBER: u64 = 867_530_900_123;
 const HEX: &str = "c0ffee5ec7e7c0ffee5ec7e7c0ffee5ec7e7c0ffee5ec7e7c0ffee5ec7e7c0ff";
 
-/// A vault with a key-only wallet, `grant`, bound to [`ACCOUNT`].
+/// A vault with two key-only wallets bound to [`ACCOUNT`]: `grant`, and `contract`, made for MIP-0013.
 fn vault() -> Vault {
     let vault = Vault::new();
     let bind = format!("{CHAIN}:{ACCOUNT}");
     vault.ok(&[
         "wallet", "create", "--name", "grant", "--key", "jubjub", "--bind", &bind,
+    ]);
+    vault.ok(&[
+        "wallet",
+        "create",
+        "--name",
+        "contract",
+        "--key",
+        "jubjub",
+        "--bind",
+        &bind,
+        "--scheme",
+        "midnight:account:auth:v1",
     ]);
     vault
 }
@@ -35,6 +47,10 @@ fn file(vault: &Vault, text: &str) -> PathBuf {
 }
 
 fn sign(vault: &Vault, credential: &str, path: &Path) -> Output {
+    sign_with(vault, "grant", credential, path)
+}
+
+fn sign_with(vault: &Vault, wallet: &str, credential: &str, path: &Path) -> Output {
     let path = path.to_str().unwrap();
     vault.run(
         credential,
@@ -42,7 +58,7 @@ fn sign(vault: &Vault, credential: &str, path: &Path) -> Output {
             "sign",
             "message",
             "--wallet",
-            "grant",
+            wallet,
             "--chain",
             CHAIN,
             "--typed-data",
@@ -254,6 +270,16 @@ fn midnight_refusals() -> Vec<(&'static str, String, &'static str)> {
             },
         ),
         (
+            "a circuit under a scheme the key was not made for",
+            with(authorisation(), |r| r["circuit"] = json!(TEXT)).to_string(),
+            "`scheme`: expected midnight:account:grant:auth:v1",
+        ),
+        (
+            "a grant operation without a layout",
+            with(withdrawal(), |r| r["circuit"] = json!(TEXT)).to_string(),
+            "`circuit`: expected a grant operation OWS holds the types of",
+        ),
+        (
             "a withdrawal re-typed",
             with(
                 withdrawal(),
@@ -315,11 +341,21 @@ fn a_refusal_prints_nothing_of_the_file() {
     }
     assert!(faults.is_empty(), "{}", faults.join(""));
     // What is one member away from each case is signed.
-    for request in [authorisation(), withdrawal(), draft()] {
+    for (wallet, request) in [
+        ("contract", authorisation()),
+        ("grant", withdrawal()),
+        ("grant", draft()),
+    ] {
         let path = file(&vault, &request.to_string());
-        let output = sign(&vault, "", &path);
+        let output = sign_with(&vault, wallet, "", &path);
         assert!(output.status.success(), "{}", printed(&output));
     }
+    // Under a token without a policy that lists its tag, the same authorisation is denied unnamed.
+    let request = with(authorisation(), |r| r["circuit"] = json!(TEXT));
+    let path = file(&vault, &request.to_string());
+    let output = sign_with(&vault, "contract", &vault.token("contract"), &path);
+    let expected = "lists its tag in allowed_typed_data_domains";
+    assert_eq!(fault("an unlisted tag", &output, expected), None);
 }
 
 /// Whether a path names a file, a regular one and a small one may show. The path is the caller's.

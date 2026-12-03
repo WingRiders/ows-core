@@ -55,6 +55,13 @@ Create a policy JSON file and register it:
       "contracts": ["0x000000000022D473030F116dDEE9F6B43aC78BA3"]
     }
 
+### Typed-data domain restriction
+
+    {
+      "type": "allowed_typed_data_domains",
+      "domains": ["midnight:account:auth:v1:set_note"]
+    }
+
 ## 3. Multiple Policies on One Key
 
 All attached policies must allow (AND semantics):

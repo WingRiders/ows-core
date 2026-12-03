@@ -319,6 +319,9 @@ pub fn sign_typed_data_with_api_key(
     //    signer takes, or the key derived for the chain
     let key = match &key_type {
         ows_core::KeyType::KeyOnly(_) => {
+            if signer.typed_data_needs_listing(&typed_data_ctx) {
+                require_listed_domain(&key_file, &typed_data_ctx, vault_path)?;
+            }
             enforce_policies(
                 &key_file,
                 &wallet.id,
@@ -405,6 +408,28 @@ pub fn enforce_policies_and_decrypt_key(
     )?;
     let key = decrypt_key_from_api_key(&key_file, &wallet, token, chain.chain_type, index)?;
     Ok((key, key_file))
+}
+
+/// Deny typed data whose types OWS has not checked unless a policy on the key lists its domain. The
+/// values such a request shows are the caller's reading of the bytes it signs, so a token signs it
+/// only where the owner named the domain, and a token without a policy signs none.
+fn require_listed_domain(
+    key_file: &ApiKeyFile,
+    typed_data: &ows_core::policy::TypedDataContext,
+    vault_path: Option<&Path>,
+) -> Result<(), OwsLibError> {
+    let policies = load_policies_for_key(key_file, vault_path)?;
+    let domain = typed_data.domain_name.as_deref().unwrap_or_default();
+    if policy_engine::lists_typed_data_domain(&policies, domain) {
+        return Ok(());
+    }
+    Err(OwsLibError::Core(OwsError::PolicyDenied {
+        policy_id: String::new(),
+        reason:
+            "OWS cannot check the types of this circuit's values: a token signs it only when one \
+                 of its policies lists its tag in allowed_typed_data_domains"
+                .into(),
+    }))
 }
 
 /// Run every policy on the key over the request, as [`enforce_policies_and_decrypt_key`] does before

@@ -423,11 +423,14 @@ pub fn create_wallet(
 /// a copy encrypted under its token. `bind`, a `<chain>:<network>:<address>` the key is made for, is
 /// stored with it as given, for the chain's signer to hold the key to; one that signer would refuse to
 /// sign for is refused here. There is no key without one: nothing signs with an unbound key, and a
-/// binding is never added later. Its public key, fingerprint and binding are listed with it.
+/// binding is never added later. `scheme`, the one signing scheme the key is made for, is stored and
+/// checked in the same way, and never changes; a key made without one signs under its chain's default.
+/// Its public key, fingerprint and binding are listed with it, and the domains it signs.
 pub fn create_key_only_wallet(
     name: &str,
     curve: KeyCurve,
     bind: &str,
+    scheme: Option<&str>,
     passphrase: Option<&str>,
     vault_path: Option<&Path>,
 ) -> Result<WalletInfo, OwsLibError> {
@@ -442,6 +445,7 @@ pub fn create_key_only_wallet(
         curve,
         public_key: key.public_key,
         bind: Some(bind.to_string()),
+        scheme: scheme.map(str::to_string),
     });
     check_binding(&key_type)?;
     let crypto_json = serde_json::to_value(encrypt(key.secret.expose(), passphrase)?)?;

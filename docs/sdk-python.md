@@ -118,9 +118,9 @@ for acct in wallet["accounts"]:
     print(f"{acct['chain_id']}: {acct['address']}")
 ```
 
-#### `create_key_only_wallet(name, curve, bind, passphrase=None, vault_path_opt=None)`
+#### `create_key_only_wallet(name, curve, bind, passphrase=None, vault_path_opt=None, scheme=None)`
 
-Create a key-only wallet: one random key, no mnemonic and no accounts, never exportable. A Midnight grant key is a `jubjub` key bound to the account it serves; it signs only for that account and network (see `docs/midnight.md`).
+Create a key-only wallet: one random key, no mnemonic and no accounts, never exportable. A Midnight grant key is a `jubjub` key bound to the account it serves; it signs only for that account and network, under the one scheme it was made for (see `docs/midnight.md`). `scheme` names it: on Midnight `midnight:account:grant:auth:v1` (the default) or `midnight:account:auth:v1`.
 
 ```python
 wallet = create_key_only_wallet("grant-key", "jubjub", "midnight:preprod:<account address>")

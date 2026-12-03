@@ -158,6 +158,22 @@ Restricts which smart contracts an API key can sign EIP-712 typed data for. The 
 }
 ```
 
+### `allowed_typed_data_domains`
+
+Restricts which typed data an API key can sign to the domains it lists, by the name the request is signed under: EIP-712's `domain.name`, or on Midnight the tag.
+
+```json
+{
+  "type": "allowed_typed_data_domains",
+  "domains": ["midnight:account:auth:v1:set_note"]
+}
+```
+
+**Behavior:**
+- For anything but `sign_typed_data`, this rule **passes through**.
+- For `sign_typed_data`, the domain name must be in the list, whole and exactly as written. Typed data without one is **denied**.
+- Where the chain's signer cannot check the types a request gives its values, a token signs it only when one of its policies lists the domain in this rule. That holds for every circuit under MIP-0013's scheme `midnight:account:auth:v1` ([Midnight](midnight.md#what-it-signs)). List a tag only in a policy whose executable knows the circuit's layout and reads `signed_bytes`, not `args`: the rule on its own lets the token sign any values under that tag.
+
 ## Custom Executable Policies
 
 For anything declarative rules can't express — on-chain simulation, external API calls, complex business logic. Custom executables are the escape hatch.
@@ -357,7 +373,7 @@ An authorisation request names its circuit (for a grant, its operation) as `prim
 }
 ```
 
-An authorisation's signature covers its values' bytes, not their types. For three tags, `midnight:account:grant:auth:v1:` followed by `withdraw_unshielded`, `withdraw_shielded` or `withdraw_shielded_to_contract`, OWS refuses any typing but the circuit's own, so `types_checked` is `true` and a policy reads a value by its position under the tag (here `args[2]` is the amount). For every other tag, Passport's fourth grant withdrawal `midnight:account:grant:auth:v1:withdraw_unshielded_ct` included, `types_checked` is `false`: the typing is the caller's, and a policy MUST NOT judge `args` or `witnesses` on their own. It cuts `signed_bytes`, the arguments then the witness values end to end, by the layout of the circuit it knows, or denies. The signing path gives the tag, `args`, `types_checked` and `signed_bytes`, not a call record: `contracts` is only in `transaction.chain_extra`, for a transaction OWS funds and reads the calls from. A MIP-0013 authorisation:
+An authorisation's signature covers its values' bytes, not their types. Under MIP-0033's grant scheme OWS signs three operations, `withdraw_unshielded`, `withdraw_shielded` and `withdraw_shielded_to_contract`, and refuses any typing but the circuit's own, so `types_checked` is `true` and a policy reads a value by its position under the tag (here `args[2]` is the amount). Any other grant operation is refused before a policy runs, Passport's fourth, `withdraw_unshielded_ct`, included. Under MIP-0013's scheme `types_checked` is `false`, and a request reaches a policy only when one of the token's policies lists its tag in [`allowed_typed_data_domains`](#allowed_typed_data_domains): the typing is the caller's, and a policy MUST NOT judge `args` or `witnesses` on their own. It cuts `signed_bytes`, the arguments then the witness values end to end, by the layout of the circuit it knows, or denies. The signing path gives the tag, `args`, `types_checked` and `signed_bytes`, not a call record: `contracts` is only in `transaction.chain_extra`, for a transaction OWS funds and reads the calls from. A MIP-0013 authorisation:
 
 ```json
 {

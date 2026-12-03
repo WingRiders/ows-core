@@ -55,7 +55,7 @@ ows sign tx --wallet agent-treasury --chain evm --tx "deadbeef..."
 | Function | Description |
 |----------|-------------|
 | `createWallet(name, passphrase?, words?, vaultPath?)` | Create a new wallet with addresses for the current auto-derived chain set |
-| `createKeyOnlyWallet(name, curve, bind, passphrase?, vaultPath?)` | Create a wallet holding one key on `curve` (`jubjub`) bound to what it is made for: no mnemonic, no accounts, never exported |
+| `createKeyOnlyWallet(name, curve, bind, passphrase?, vaultPath?, scheme?)` | Create a wallet holding one key on `curve` (`jubjub`) bound to what it is made for and to one signing `scheme`: no mnemonic, no accounts, never exported |
 | `importWalletMnemonic(name, mnemonic, passphrase?, index?, vaultPath?)` | Import a wallet from a BIP-39 mnemonic |
 | `importWalletPrivateKey(name, privateKeyHex, passphrase?, vaultPath?, chain?, secp256k1Key?, ed25519Key?, ed25519Bip32Key?)` | Import a wallet from a private key |
 | `listWallets(vaultPath?)` | List all wallets in the vault |

@@ -118,6 +118,7 @@ fn a_key_only_wallet_holds_one_fresh_key_and_no_accounts() {
             curve: KeyCurve::Jubjub,
             public_key: key.public_key.clone(),
             bind: Some(BIND.into()),
+            scheme: None,
         })
     );
     assert!(!stored.exportable);
@@ -133,7 +134,13 @@ pub(crate) const BIND: &str =
     "midnight:stagenet:1111111111111111111111111111111111111111111111111111111111111111";
 
 pub(crate) fn create_bound(vault: &Path, name: &str, bind: &str) -> WalletInfo {
-    ops::create_key_only_wallet(name, KeyCurve::Jubjub, bind, None, Some(vault)).unwrap()
+    ops::create_key_only_wallet(name, KeyCurve::Jubjub, bind, None, None, Some(vault)).unwrap()
+}
+
+/// A wallet whose key is made for a contract that gates its circuits by MIP-0013.
+pub(crate) fn create_contract_key(vault: &Path, name: &str) -> WalletInfo {
+    let scheme = Some("midnight:account:auth:v1");
+    ops::create_key_only_wallet(name, KeyCurve::Jubjub, BIND, scheme, None, Some(vault)).unwrap()
 }
 
 #[test]
@@ -168,6 +175,7 @@ fn a_bound_key_keeps_its_binding_as_given_and_lists_it() {
 fn a_bound_key_lists_the_domains_it_signs_and_an_unbound_one_none() {
     let dir = tempfile::tempdir().unwrap();
     create_bound(dir.path(), "treasury-agent", BIND);
+    create_contract_key(dir.path(), "contract");
     store_unbound(dir.path(), "unbound");
     let signs = |name: &str| {
         ops::get_wallet(name, Some(dir.path()))
@@ -181,14 +189,14 @@ fn a_bound_key_lists_the_domains_it_signs_and_an_unbound_one_none() {
         [
             "midnight:account:grant:request:v1",
             "midnight:account:grant:auth:v1",
-            "midnight:account:auth:v1",
         ]
     );
+    assert_eq!(signs("contract"), ["midnight:account:auth:v1"]);
     assert!(signs("unbound").is_empty());
     let listed = ops::list_wallets(Some(dir.path())).unwrap();
     assert!(listed
         .iter()
-        .any(|w| w.key.as_ref().unwrap().signs.len() == 3));
+        .any(|w| w.key.as_ref().unwrap().signs.len() == 2));
     let stored = std::fs::read_dir(vault::wallets_dir(Some(dir.path())).unwrap())
         .unwrap()
         .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
@@ -205,8 +213,9 @@ fn a_binding_that_is_not_chain_network_address_is_refused_before_anything_is_sto
         "midnight:stagenet:a b",
         "",
     ] {
-        let err = ops::create_key_only_wallet("k", KeyCurve::Jubjub, bad, None, Some(dir.path()))
-            .unwrap_err();
+        let err =
+            ops::create_key_only_wallet("k", KeyCurve::Jubjub, bad, None, None, Some(dir.path()))
+                .unwrap_err();
         assert!(err.to_string().contains("is not a binding"), "{bad}: {err}");
     }
     assert!(ops::list_wallets(Some(dir.path())).unwrap().is_empty());
@@ -227,12 +236,38 @@ fn a_binding_no_signer_signs_for_is_refused_before_anything_is_stored() {
         ),
         ("cip34:0-9:addr1abc", "unknown Cardano network"),
     ] {
-        let err = ops::create_key_only_wallet("k", KeyCurve::Jubjub, bad, None, Some(dir.path()))
-            .map(|wallet| wallet.key)
-            .expect_err(bad);
+        let err =
+            ops::create_key_only_wallet("k", KeyCurve::Jubjub, bad, None, None, Some(dir.path()))
+                .map(|wallet| wallet.key)
+                .expect_err(bad);
         assert!(err.to_string().contains(why), "{bad}: {err}");
     }
     assert!(ops::list_wallets(Some(dir.path())).unwrap().is_empty());
+}
+
+/// The scheme is fixed when the key is made: kept with it as given, and one its signer does not sign
+/// makes no key.
+#[test]
+fn a_keys_scheme_is_stored_when_it_is_made_and_an_unknown_one_makes_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Some(dir.path());
+    for bad in ["midnight:account:auth:k1:v1", "grant", ""] {
+        let err = ops::create_key_only_wallet("k", KeyCurve::Jubjub, BIND, Some(bad), None, vault)
+            .map(|wallet| wallet.key)
+            .expect_err(bad);
+        assert!(
+            err.to_string().contains("a scheme Midnight does not sign"),
+            "{bad}: {err}"
+        );
+    }
+    assert!(ops::list_wallets(vault).unwrap().is_empty());
+
+    create_contract_key(dir.path(), "contract");
+    let stored = vault::load_wallet_by_name_or_id("contract", vault).unwrap();
+    let KeyType::KeyOnly(key) = stored.key_type else {
+        panic!("a key-only wallet");
+    };
+    assert_eq!(key.scheme.as_deref(), Some("midnight:account:auth:v1"));
 }
 
 #[test]
@@ -240,7 +275,7 @@ fn a_key_only_wallet_needs_a_free_name() {
     let dir = tempfile::tempdir().unwrap();
     create(dir.path(), "k");
     assert!(matches!(
-        ops::create_key_only_wallet("k", KeyCurve::Jubjub, BIND, None, Some(dir.path())),
+        ops::create_key_only_wallet("k", KeyCurve::Jubjub, BIND, None, None, Some(dir.path())),
         Err(OwsLibError::WalletNameExists(_))
     ));
     assert_eq!(ops::list_wallets(Some(dir.path())).unwrap().len(), 1);

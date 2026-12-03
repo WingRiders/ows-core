@@ -156,7 +156,6 @@ def test_key_only_wallet_signs_a_grant_request_and_returns_what_it_signed(vault_
     assert key["signs"] == [
         "midnight:account:grant:request:v1",
         "midnight:account:grant:auth:v1",
-        "midnight:account:auth:v1",
     ]
     assert ows.get_wallet("grant-key", vault_path_opt=vault_dir)["key"] == key
     # A key bound to nothing would sign nothing, so there is none without a binding.
@@ -206,8 +205,21 @@ def test_key_only_wallet_signs_a_grant_request_and_returns_what_it_signed(vault_
         "witnesses": [{"type": "Bytes<32>", "value": "66" * 32}],
         "authNonce": "0",
     }
+    # A key signs under the one scheme it was made for, so this takes a key made for MIP-0013.
+    with pytest.raises(RuntimeError, match="`scheme`: expected midnight:account:grant:auth:v1"):
+        ows.sign_typed_data(
+            "grant-key", "midnight:stagenet", json.dumps(auth), vault_path_opt=vault_dir
+        )
+    contract = ows.create_key_only_wallet(
+        "contract-key", "jubjub", bind, vault_path_opt=vault_dir, scheme="midnight:account:auth:v1"
+    )
+    assert contract["key"]["signs"] == ["midnight:account:auth:v1"]
+    with pytest.raises(RuntimeError, match="a scheme Midnight does not sign"):
+        ows.create_key_only_wallet(
+            "k1", "jubjub", bind, vault_path_opt=vault_dir, scheme="midnight:account:auth:k1:v1"
+        )
     authorised = ows.sign_typed_data(
-        "grant-key", "midnight:stagenet", json.dumps(auth), vault_path_opt=vault_dir
+        "contract-key", "midnight:stagenet", json.dumps(auth), vault_path_opt=vault_dir
     )
     assert len(authorised["signature"]) == 208
     assert authorised["signed_data"] is None

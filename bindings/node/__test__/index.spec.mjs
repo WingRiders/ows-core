@@ -110,7 +110,6 @@ describe('@open-wallet-standard/core', () => {
       assert.deepEqual(wallet.key.signs, [
         'midnight:account:grant:request:v1',
         'midnight:account:grant:auth:v1',
-        'midnight:account:auth:v1',
       ]);
       assert.deepEqual(getWallet('grant-key', vault).key, wallet.key);
       // A key bound to nothing would sign nothing, so there is none without a binding.
@@ -153,7 +152,12 @@ describe('@open-wallet-standard/core', () => {
         witnesses: [{ type: 'Bytes<32>', value: '66'.repeat(32) }],
         authNonce: '0',
       };
-      const authorised = signTypedData('grant-key', 'midnight:stagenet', JSON.stringify(auth), undefined, undefined, vault);
+      // A key signs under the one scheme it was made for, so this takes a key made for MIP-0013.
+      assert.throws(() => signTypedData('grant-key', 'midnight:stagenet', JSON.stringify(auth), undefined, undefined, vault), /`scheme`: expected midnight:account:grant:auth:v1/);
+      const contract = createKeyOnlyWallet('contract-key', 'jubjub', bind, undefined, vault, 'midnight:account:auth:v1');
+      assert.deepEqual(contract.key.signs, ['midnight:account:auth:v1']);
+      assert.throws(() => createKeyOnlyWallet('k1', 'jubjub', bind, undefined, vault, 'midnight:account:auth:k1:v1'), /a scheme Midnight does not sign/);
+      const authorised = signTypedData('contract-key', 'midnight:stagenet', JSON.stringify(auth), undefined, undefined, vault);
       assert.equal(authorised.signature.length, 208);
       assert.equal(authorised.signedData, undefined);
     } finally {

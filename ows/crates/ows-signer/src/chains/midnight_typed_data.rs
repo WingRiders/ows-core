@@ -14,7 +14,9 @@
 //! circuit, grinds the challenge and signs it in the 104-byte ground form.
 //!
 //! Every wallet but a key-only JubJub one is refused, as is an unbound key, and a request for
-//! another network or account than the key's binding names.
+//! another network or account than the key's binding names, or under another scheme than the one the
+//! key was made for: a grant key signs grant requests and grant operations, a key for a contract
+//! signs MIP-0013 authorisations, and neither signs the other's.
 
 use ows_core::policy::TypedDataContext;
 use ows_core::{KeyCurve, KeyOnlyKey, KeyType};
@@ -33,6 +35,22 @@ struct BoundKey<'a> {
     /// The key's wire form as the wallet record lists it, lowercase hex.
     public_key: &'a str,
     account: [u8; 32],
+    /// The one authorisation scheme the key signs under, fixed when it was made.
+    scheme: &'static str,
+}
+
+/// The scheme a key was made for: MIP-0033's grant scheme unless its record names MIP-0013's. A
+/// grant key has no use for MIP-0013's tags, which are the account's device circuits, and a key made
+/// for another contract has none for a grant's.
+fn key_scheme(key: &KeyOnlyKey) -> Result<&'static str, SignerError> {
+    match key.scheme.as_deref() {
+        None | Some(GRANT_AUTH_SCHEME) => Ok(GRANT_AUTH_SCHEME),
+        Some(AUTH_SCHEME) => Ok(AUTH_SCHEME),
+        Some(_) => Err(invalid(format!(
+            "the wallet's key was made for a scheme Midnight does not sign: expected MIP-0033's \
+             {GRANT_AUTH_SCHEME} or MIP-0013's {AUTH_SCHEME}"
+        ))),
+    }
 }
 
 fn invalid(message: impl Into<String>) -> SignerError {
@@ -76,6 +94,7 @@ fn bound_key<'a>(chain_id: &str, key: &'a KeyType) -> Result<BoundKey<'a>, Signe
     Ok(BoundKey {
         public_key: &key.public_key,
         account,
+        scheme: key_scheme(key)?,
     })
 }
 
@@ -105,7 +124,7 @@ impl MidnightTypedDataForm {
     }
 }
 
-/// An authorisation request for the account the key is bound to.
+/// An authorisation request for the account the key is bound to, under the scheme it was made for.
 fn bound_authorisation(
     bound: &BoundKey<'_>,
     typed_data_json: &str,
@@ -117,22 +136,50 @@ fn bound_authorisation(
             hex::encode(bound.account)
         )));
     }
+    if request.scheme().name() != bound.scheme {
+        return Err(invalid(format!(
+            "`scheme`: expected {}, the one scheme the wallet's key was made for",
+            bound.scheme
+        )));
+    }
     Ok(request)
 }
 
-/// The domains the key `key` describes signs Midnight typed data under, as the MIPs name them: the
-/// grant request's (`midnight:account:grant:request:v1`, MIP-0033 §9.2), then the two authorisation
-/// schemes, to which each call appends its circuit: MIP-0033's grant withdrawals
-/// (`midnight:account:grant:auth:v1`) and MIP-0013's authorisations (`midnight:account:auth:v1`).
-/// None for a key that signs no Midnight typed data on `chain_id`: one that is not key-only JubJub,
-/// or not bound to an account there.
-pub(crate) fn typed_data_domains(chain_id: &str, key: &KeyType) -> Vec<String> {
-    if bound_key(chain_id, key).is_err() {
-        return Vec::new();
+/// Refuse a grant request for a key made for another scheme: it could use no grant it asked for.
+fn check_grant_key(bound: &BoundKey<'_>) -> Result<(), SignerError> {
+    if bound.scheme == GRANT_AUTH_SCHEME {
+        return Ok(());
     }
-    [GRANT_REQUEST_DOMAIN, GRANT_AUTH_SCHEME, AUTH_SCHEME]
-        .map(str::to_string)
-        .to_vec()
+    Err(invalid(format!(
+        "the wallet's key was made for {} and signs no grant request",
+        bound.scheme
+    )))
+}
+
+/// The domains the key `key` describes signs Midnight typed data under, as the MIPs name them. A
+/// grant key: the grant request's (`midnight:account:grant:request:v1`, MIP-0033 §9.2) and the grant
+/// withdrawals' stem (`midnight:account:grant:auth:v1`). A key made for MIP-0013: the stem of its
+/// authorisations (`midnight:account:auth:v1`). To a stem each call appends its circuit. None for a
+/// key that signs no Midnight typed data on `chain_id`: one that is not key-only JubJub, or not bound
+/// to an account there.
+pub(crate) fn typed_data_domains(chain_id: &str, key: &KeyType) -> Vec<String> {
+    let domains: &[&str] = match bound_key(chain_id, key) {
+        Ok(bound) if bound.scheme == GRANT_AUTH_SCHEME => {
+            &[GRANT_REQUEST_DOMAIN, GRANT_AUTH_SCHEME]
+        }
+        Ok(_) => &[AUTH_SCHEME],
+        Err(_) => &[],
+    };
+    domains.iter().map(|domain| domain.to_string()).collect()
+}
+
+/// Whether `context`, which [`typed_data_context`] built, describes an authorisation whose typing is
+/// the caller's word: OWS holds no layout for its circuit.
+pub(crate) fn types_unchecked(context: &TypedDataContext) -> bool {
+    context
+        .chain_extra
+        .as_ref()
+        .is_some_and(|extra| extra["types_checked"] == false)
 }
 
 /// Check Midnight typed data for the key `key` describes and build its policy context. An
@@ -187,6 +234,7 @@ pub(crate) fn typed_data_context(
             chain_extra: Some(extra),
         });
     }
+    check_grant_key(&bound)?;
     check_grant_request_draft(typed_data_json, chain_id, &bound.account)?;
     let draft: Value = serde_json::from_str(typed_data_json)
         .map_err(|e| invalid(format!("grant request draft: {}", json_error(&e))))?;
@@ -227,6 +275,7 @@ pub(crate) fn sign_typed_data(
             public_key: Some(public_key.to_vec()),
         }));
     }
+    check_grant_key(&bound)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| SignerError::SigningFailed("the system clock is before 1970".into()))?

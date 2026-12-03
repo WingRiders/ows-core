@@ -8,9 +8,11 @@
 //! - `midnight:account:grant:auth:v1:withdraw_shielded`
 //! - `midnight:account:grant:auth:v1:withdraw_shielded_to_contract`
 //!
-//! Any other tag is signed with its typing unchecked (`types_checked` false), Passport's fourth grant
-//! withdrawal, `midnight:account:grant:auth:v1:withdraw_unshielded_ct`, included. A policy cuts its
-//! `signed_bytes` by the circuit's layout, or denies.
+//! The grant scheme is closed: an operation that is not one of the three is refused, Passport's
+//! fourth grant withdrawal, `withdraw_unshielded_ct`, included, until OWS holds its layout. MIP-0013's
+//! scheme is open, since any contract may use it: its circuits are signed with their typing unchecked
+//! (`types_checked` false), under a token only when a policy of the token lists the tag. That policy
+//! cuts `signed_bytes` by the circuit's layout, or denies.
 
 use serde_json::Value;
 
@@ -102,6 +104,14 @@ impl Layout {
             names(self.witnesses)
         )))
     }
+}
+
+/// The refusal of a grant operation without a layout. It names the ones OWS signs, not the request's.
+pub(super) fn unknown_operation() -> SignerError {
+    invalid(
+        "`circuit`: expected a grant operation OWS holds the types of: withdraw_unshielded, \
+         withdraw_shielded or withdraw_shielded_to_contract",
+    )
 }
 
 fn matches(types: &[Type], values: &[Value]) -> bool {

@@ -18,11 +18,27 @@ fn key_only(public_key: &str, bind: Option<&str>) -> KeyType {
         curve: KeyCurve::Jubjub,
         public_key: public_key.to_string(),
         bind: bind.map(String::from),
+        scheme: None,
     })
 }
 
+/// A key bound to the account, made without a scheme: a grant key.
 fn bound(public_key: &str) -> KeyType {
     key_only(public_key, Some(&format!("{CHAIN}:{ACCOUNT}")))
+}
+
+/// A key bound to the account and made for `scheme`.
+fn made_for(scheme: &str, public_key: &str) -> KeyType {
+    let KeyType::KeyOnly(mut key) = bound(public_key) else {
+        unreachable!("a key-only key");
+    };
+    key.scheme = Some(scheme.into());
+    KeyType::KeyOnly(key)
+}
+
+/// A key for a contract that gates its circuits by MIP-0013.
+fn contract_key(public_key: &str) -> KeyType {
+    made_for(AUTH_SCHEME, public_key)
 }
 
 fn draft() -> String {
@@ -38,18 +54,23 @@ fn refusal(key: &KeyType, json: &str) -> String {
 }
 
 /// A key lists the domains it signs exactly when it signs anything at all: a key-only JubJub key
-/// bound to an account on the chain, and then the grant request's domain and the two authorisation
-/// schemes, as the MIPs name them.
+/// bound to an account on the chain, and then the domains of the scheme it was made for, as the MIPs
+/// name them.
 #[test]
 fn a_bound_jubjub_key_lists_the_domains_it_signs_and_any_other_key_none() {
     let (_, pk) = key_pair();
+    for grant_key in [bound(&pk), made_for(GRANT_AUTH_SCHEME, &pk)] {
+        assert_eq!(
+            typed_data_domains(CHAIN, &grant_key),
+            [
+                "midnight:account:grant:request:v1",
+                "midnight:account:grant:auth:v1",
+            ]
+        );
+    }
     assert_eq!(
-        typed_data_domains(CHAIN, &bound(&pk)),
-        [
-            "midnight:account:grant:request:v1",
-            "midnight:account:grant:auth:v1",
-            "midnight:account:auth:v1",
-        ]
+        typed_data_domains(CHAIN, &contract_key(&pk)),
+        ["midnight:account:auth:v1"]
     );
     let elsewhere = key_only(&pk, Some(&format!("midnight:preview:{ACCOUNT}")));
     let short = key_only(&pk, Some(&format!("{CHAIN}:abcd")));
@@ -59,6 +80,7 @@ fn a_bound_jubjub_key_lists_the_domains_it_signs_and_any_other_key_none() {
         key_only(&pk, None),
         elsewhere,
         short,
+        made_for("midnight:account:auth:k1:v1", &pk),
     ] {
         assert!(typed_data_domains(CHAIN, &key).is_empty(), "{key:?}");
     }
@@ -121,7 +143,7 @@ fn a_key_serde_json_reads_as_its_own_is_refused_in_both_forms() {
         "witnesses": [], "authNonce": 7
     })
     .to_string();
-    typed_data_context(CHAIN, &bound(&pk), &authorisation).unwrap();
+    typed_data_context(CHAIN, &contract_key(&pk), &authorisation).unwrap();
     let mut cases = Vec::new();
     for key in [
         "$serde_json::private::Number",
@@ -139,7 +161,12 @@ fn a_key_serde_json_reads_as_its_own_is_refused_in_both_forms() {
     }
     cases.push(r#"{"$serde_json::private::RawValue":"{}"}"#.to_string());
     for json in cases {
-        let refusal = refusal(&bound(&pk), &json);
+        let key = if json.starts_with(r#"{"account""#) || json.contains(r#""circuit""#) {
+            contract_key(&pk)
+        } else {
+            bound(&pk)
+        };
+        let refusal = refusal(&key, &json);
         assert!(
             refusal.contains("$serde_json::private::"),
             "{json}: {refusal}"
@@ -419,7 +446,7 @@ fn typed_data_forms_are_told_apart_by_their_top_level_members() {
 fn an_authorisation_is_described_with_its_circuit_args_and_witnesses() {
     let (_, pk) = key_pair();
     let json = authorisation(ACCOUNT);
-    let context = typed_data_context(CHAIN, &bound(&pk), &json).unwrap();
+    let context = typed_data_context(CHAIN, &contract_key(&pk), &json).unwrap();
     assert_eq!(context.primary_type, "swap_exact_in");
     assert_eq!(
         context.domain_name.as_deref(),
@@ -457,11 +484,11 @@ fn an_authorisation_is_described_with_its_circuit_args_and_witnesses() {
 #[test]
 fn an_authorisation_carries_no_call_record() {
     let (_, pk) = key_pair();
-    for json in [
-        authorisation(ACCOUNT),
-        withdrawal("withdraw_shielded", ACCOUNT),
+    for (key, json) in [
+        (contract_key(&pk), authorisation(ACCOUNT)),
+        (bound(&pk), withdrawal("withdraw_shielded", ACCOUNT)),
     ] {
-        let context = typed_data_context(CHAIN, &bound(&pk), &json).unwrap();
+        let context = typed_data_context(CHAIN, &key, &json).unwrap();
         let extra = context.chain_extra.unwrap();
         assert!(extra.get("contracts").is_none(), "{extra}");
         for given in ["args", "types_checked", "signed_bytes"] {
@@ -474,7 +501,8 @@ fn an_authorisation_carries_no_call_record() {
 fn an_authorisation_signs_in_the_ground_form_and_verifies() {
     let (key, pk) = key_pair();
     let json = authorisation(ACCOUNT);
-    let signed = sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &json).unwrap();
+    let signed =
+        sign_typed_data(CHAIN, &contract_key(&pk), key.to_secret().expose(), &json).unwrap();
     assert!(signed.signed_data.is_none());
     assert_eq!(signed.output.signature.len(), AUTHORISATION_SIGNATURE_LEN);
     assert_eq!(
@@ -493,17 +521,17 @@ fn an_authorisation_signs_in_the_ground_form_and_verifies() {
 fn an_authorisation_for_another_account_network_or_scheme_is_refused() {
     let (key, pk) = key_pair();
     let other = authorisation(&"22".repeat(32));
-    let err = refusal(&bound(&pk), &other);
+    let err = refusal(&contract_key(&pk), &other);
     assert!(
         err.contains(&format!(
             "`account`: expected {ACCOUNT}, the account the wallet's key is bound to"
         )),
         "{err}"
     );
-    assert!(sign_typed_data(CHAIN, &bound(&pk), key.to_secret().expose(), &other).is_err());
+    assert!(sign_typed_data(CHAIN, &contract_key(&pk), key.to_secret().expose(), &other).is_err());
 
     let json = authorisation(ACCOUNT);
-    let err = typed_data_context("midnight:preview", &bound(&pk), &json)
+    let err = typed_data_context("midnight:preview", &contract_key(&pk), &json)
         .unwrap_err()
         .to_string();
     assert!(
@@ -514,14 +542,14 @@ fn an_authorisation_for_another_account_network_or_scheme_is_refused() {
     );
     assert!(sign_typed_data(
         "midnight:preview",
-        &bound(&pk),
+        &contract_key(&pk),
         key.to_secret().expose(),
         &json
     )
     .is_err());
 
     let other_scheme = json.replace("midnight:account:auth:v1", "midnight:account:auth:v2");
-    assert!(refusal(&bound(&pk), &other_scheme).contains("`scheme`: expected MIP-0013's"));
+    assert!(refusal(&contract_key(&pk), &other_scheme).contains("`scheme`: expected MIP-0013's"));
 }
 
 #[test]
@@ -535,8 +563,75 @@ fn only_a_bound_key_only_jubjub_wallet_signs_an_authorisation() {
         assert!(sign_typed_data(CHAIN, &unfit, key.to_secret().expose(), &json).is_err());
     }
     let (other, _) = key_pair();
-    let err = sign_typed_data(CHAIN, &bound(&pk), other.to_secret().expose(), &json)
+    let err = sign_typed_data(CHAIN, &contract_key(&pk), other.to_secret().expose(), &json)
         .unwrap_err()
         .to_string();
     assert!(err.contains("does not match the public key"), "{err}");
+}
+
+/// A key signs under the one scheme it was made for, whoever asks: a grant key none of MIP-0013's
+/// tags, which on a Passport account are its device circuits, and a contract's key nothing of a grant.
+#[test]
+fn a_key_signs_only_under_the_scheme_it_was_made_for() {
+    let (key, pk) = key_pair();
+    let secret = key.to_secret();
+    let device = json!({
+        "scheme": AUTH_SCHEME, "account": ACCOUNT, "circuit": "add_device",
+        "args": [{"type": "Bytes<32>", "value": "99".repeat(32)}], "witnesses": [], "authNonce": "0"
+    })
+    .to_string();
+    for (made, request, expected) in [
+        (
+            bound(&pk),
+            device.clone(),
+            "expected midnight:account:grant:auth:v1",
+        ),
+        (
+            made_for(GRANT_AUTH_SCHEME, &pk),
+            device,
+            "expected midnight:account:grant:auth:v1",
+        ),
+        (
+            contract_key(&pk),
+            withdrawal("withdraw_unshielded", ACCOUNT),
+            "expected midnight:account:auth:v1",
+        ),
+        (contract_key(&pk), draft(), "signs no grant request"),
+    ] {
+        let refused = refusal(&made, &request);
+        assert!(refused.contains(expected), "{request}: {refused}");
+        let signed = sign_typed_data(CHAIN, &made, secret.expose(), &request);
+        assert_eq!(signed.unwrap_err().to_string(), refused);
+    }
+}
+
+#[test]
+fn a_key_made_for_a_scheme_midnight_does_not_sign_is_refused() {
+    let (_, pk) = key_pair();
+    for scheme in [
+        "midnight:account:auth:k1:v1",
+        "midnight:account:auth:v2",
+        "midnight:account:grant:request:v1",
+        "",
+    ] {
+        let key = made_for(scheme, &pk);
+        let refused = check_binding(CHAIN, &key).unwrap_err().to_string();
+        assert!(
+            refused.contains("a scheme Midnight does not sign"),
+            "{scheme}: {refused}"
+        );
+        assert_eq!(refusal(&key, &draft()), refused);
+    }
+}
+
+#[test]
+fn only_an_authorisation_ows_holds_no_layout_for_needs_listing() {
+    let (_, pk) = key_pair();
+    let unchecked =
+        |key: &KeyType, json: &str| types_unchecked(&typed_data_context(CHAIN, key, json).unwrap());
+    assert!(unchecked(&contract_key(&pk), &authorisation(ACCOUNT)));
+    assert!(!unchecked(&bound(&pk), &draft()));
+    for operation in OPERATIONS {
+        assert!(!unchecked(&bound(&pk), &withdrawal(operation, ACCOUNT)));
+    }
 }

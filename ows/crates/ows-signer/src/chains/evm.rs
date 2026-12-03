@@ -445,6 +445,7 @@ mod tests {
             curve: ows_core::KeyCurve::Jubjub,
             public_key: "ab".repeat(64),
             bind: None,
+            scheme: None,
         });
         let refusals = [
             signer

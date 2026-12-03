@@ -223,32 +223,20 @@ fn a_known_withdrawal_is_signed_only_in_its_operations_types() {
     }
 }
 
-/// A layout belongs to a whole tag. The account scheme's `withdraw_shielded` is another challenge
-/// with other arguments, and a name OWS has no layout for is the contract's own.
+/// A layout belongs to a whole tag: the account scheme's `withdraw_shielded` is another challenge with
+/// other arguments. That scheme is any contract's, so OWS has the types of none of its circuits.
 #[test]
-fn any_other_tag_is_signed_with_its_typing_unchecked() {
-    for request in [
-        shielded(),
-        unshielded(),
-        with(hidden_amount(), |r| r["circuit"] = json!("pay_invoice")),
-        with(hidden_amount(), |r| {
-            r["circuit"] = json!("Withdraw_shielded")
-        }),
-        with(hidden_amount(), |r| {
-            r["circuit"] = json!("withdraw_shielded_")
-        }),
-    ] {
+fn the_account_schemes_circuits_are_signed_with_their_typing_unchecked() {
+    for request in [shielded(), unshielded(), with_point()] {
         assert!(!parse(&request).types_checked(), "{request}");
     }
 }
 
-/// Passport's fourth grant withdrawal, `withdraw_unshielded_ct`, has no layout here: it is signed
-/// like any other circuit, in its own types or re-typed, and a policy is told they are unchecked.
+/// The grant scheme is closed: an operation OWS holds no layout for is refused in its own types and
+/// re-typed, since nothing would tell the two apart. Passport's fourth withdrawal is one.
 #[test]
-fn passports_fourth_grant_withdrawal_is_signed_with_its_typing_unchecked() {
-    let key = key(SK);
-    let pk = key.public_key().unwrap();
-    let honest = with(grant_withdrawal(), |r| {
+fn a_grant_operation_without_a_layout_is_refused() {
+    let fourth = with(grant_withdrawal(), |r| {
         r["circuit"] = json!("withdraw_unshielded_ct");
         r["args"] = json!([
             {"type": "Bytes<32>", "value": "44".repeat(32)},
@@ -257,9 +245,8 @@ fn passports_fourth_grant_withdrawal_is_signed_with_its_typing_unchecked() {
         ]);
         r["witnesses"] = json!([]);
     });
-    let retyped = with(honest.clone(), |r| {
-        let args = r["args"].as_array_mut().unwrap();
-        args.splice(
+    let retyped = with(fourth.clone(), |r| {
+        r["args"].as_array_mut().unwrap().splice(
             0..1,
             [
                 json!({"type": "Bytes<1>", "value": "44"}),
@@ -268,40 +255,37 @@ fn passports_fourth_grant_withdrawal_is_signed_with_its_typing_unchecked() {
             ],
         );
     });
-    for request in [&honest, &retyped] {
-        let parsed = parse(request);
-        assert_eq!(
-            parsed.tag(),
-            "midnight:account:grant:auth:v1:withdraw_unshielded_ct"
+    let named = |name: &str| with(grant_withdrawal(), |r| r["circuit"] = json!(name));
+    for request in [
+        fourth,
+        retyped,
+        named("pay_invoice"),
+        named("Withdraw_shielded"),
+        named("withdraw_shielded_"),
+        named("add_device"),
+    ] {
+        let refusal = refusal(&request.to_string());
+        assert!(
+            refusal.contains("`circuit`: expected a grant operation OWS holds the types of"),
+            "{request}: {refusal}"
         );
-        assert!(!parsed.types_checked(), "{request}");
-        let signature = sign_authorisation(&key, &parsed).unwrap();
-        assert!(verifies(&pk, &honest.to_string(), &signature));
     }
-    assert_eq!(
-        parse(&honest).signed_bytes(),
-        parse(&retyped).signed_bytes()
-    );
-}
-
-/// What OWS cannot type it names: a withdrawal called something else is another challenge, so its
-/// signature is no withdrawal's.
-#[test]
-fn a_withdrawal_under_another_name_is_not_a_withdrawals_signature() {
-    let key = key(SK);
-    let pk = key.public_key().unwrap();
-    let renamed = with(hidden_amount(), |r| r["circuit"] = json!("pay_invoice"));
-    let signature = sign_authorisation(&key, &parse(&renamed)).unwrap();
-    assert!(verifies(&pk, &renamed.to_string(), &signature));
-    let honest = with(grant_withdrawal(), |r| {
-        r["args"][2]["value"] = json!("400000")
-    });
-    assert!(!verifies(&pk, &honest.to_string(), &signature));
 }
 
 #[test]
 fn the_signed_bytes_are_the_values_end_to_end_whatever_their_typing() {
-    let unknown = |request: Value| with(request, |r| r["circuit"] = json!("pay_invoice"));
+    // The same values under a contract's own circuit, whose typing is the caller's.
+    let unknown = |request: Value| {
+        with(request, |r| {
+            let members = r.as_object_mut().unwrap();
+            for member in ["grantId", "issuedAt", "nonce"] {
+                members.remove(member).unwrap();
+            }
+            r["scheme"] = json!(AUTH_SCHEME);
+            r["circuit"] = json!("pay_invoice");
+            r["authNonce"] = json!("0");
+        })
+    };
     let honest = unknown(with(grant_withdrawal(), |r| {
         r["args"][2]["value"] = json!("400000")
     }));
@@ -849,7 +833,7 @@ fn a_circuit_tag_names_one_circuit() {
         let name = name.to_string();
         with(grant_withdrawal(), move |r| r["circuit"] = json!(name))
     };
-    parse(&grant(&"a".repeat(33)));
+    assert!(refusal(&grant(&"a".repeat(33)).to_string()).contains("a grant operation"));
     assert!(refusal(&grant(&"a".repeat(34)).to_string()).contains("whose tag fits 64 bytes"));
 }
 

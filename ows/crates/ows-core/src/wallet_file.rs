@@ -70,6 +70,11 @@ pub struct KeyOnlyKey {
     /// anything else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+    /// The one signing scheme the key was made for, fixed when it was made and kept as opaque text
+    /// like the binding: the signer of the chain it is bound to reads it, and says what a key made
+    /// without one signs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
 }
 
 impl KeyOnlyKey {
@@ -215,6 +220,7 @@ mod tests {
             curve: KeyCurve::Jubjub,
             public_key: "ab".repeat(64),
             bind: None,
+            scheme: None,
         });
         let json = serde_json::to_value(&key_only).unwrap();
         assert_eq!(
@@ -225,15 +231,17 @@ mod tests {
     }
 
     #[test]
-    fn a_bound_key_keeps_its_binding_as_given() {
+    fn a_bound_key_keeps_its_binding_and_scheme_as_given() {
         let bind = format!("midnight:stagenet:{}", "AB".repeat(32));
         let key = KeyOnlyKey {
             curve: KeyCurve::Jubjub,
             public_key: "ab".repeat(64),
             bind: Some(bind.clone()),
+            scheme: Some("midnight:account:auth:v1".into()),
         };
         let json = serde_json::to_value(KeyType::KeyOnly(key.clone())).unwrap();
         assert_eq!(json["key_only"]["bind"], bind.as_str());
+        assert_eq!(json["key_only"]["scheme"], "midnight:account:auth:v1");
         assert_eq!(
             key.bound_to(),
             Some(("midnight:stagenet", "AB".repeat(32).as_str()))

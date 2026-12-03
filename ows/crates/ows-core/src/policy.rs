@@ -20,6 +20,11 @@ pub enum PolicyRule {
     /// Deny typed data signing if `domain.verifyingContract` is not in the allowlist.
     /// Passes through for non-typed-data signing operations.
     AllowedTypedDataContracts { contracts: Vec<String> },
+
+    /// Deny typed data signing if the typed data's domain name is not in the list, compared exactly.
+    /// Passes through for non-typed-data signing operations. Where a chain's signer cannot check what
+    /// a request's values mean, a token signs it only when one of its policies lists its domain here.
+    AllowedTypedDataDomains { domains: Vec<String> },
 }
 
 /// A stored policy definition.
@@ -435,6 +440,22 @@ mod tests {
 
         let deserialized: PolicyRule = serde_json::from_value(json).unwrap();
         assert_eq!(deserialized, rule);
+    }
+
+    #[test]
+    fn test_policy_rule_serde_allowed_typed_data_domains() {
+        let rule = PolicyRule::AllowedTypedDataDomains {
+            domains: vec!["midnight:account:auth:v1:set_note".into()],
+        };
+        let json = serde_json::to_value(&rule).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "allowed_typed_data_domains",
+                "domains": ["midnight:account:auth:v1:set_note"]
+            })
+        );
+        assert_eq!(serde_json::from_value::<PolicyRule>(json).unwrap(), rule);
     }
 
     #[test]

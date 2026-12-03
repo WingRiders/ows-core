@@ -149,9 +149,9 @@ console.log(wallet.accounts);
 
 **Returns:** `WalletInfo`
 
-#### `createKeyOnlyWallet(name, curve, bind, passphrase?, vaultPath?)`
+#### `createKeyOnlyWallet(name, curve, bind, passphrase?, vaultPath?, scheme?)`
 
-Create a key-only wallet: one random key, no mnemonic and no accounts, never exportable. A Midnight grant key is a `jubjub` key bound to the account it serves; it signs only for that account and network (see `docs/midnight.md`).
+Create a key-only wallet: one random key, no mnemonic and no accounts, never exportable. A Midnight grant key is a `jubjub` key bound to the account it serves; it signs only for that account and network, under the one scheme it was made for (see `docs/midnight.md`).
 
 ```javascript
 const wallet = createKeyOnlyWallet("grant-key", "jubjub", "midnight:preprod:<account address>");
@@ -166,6 +166,7 @@ console.log(wallet.key.fingerprint);
 | `bind` | `string` | &mdash; | `<chain>:<network>:<address>` the key is made for |
 | `passphrase` | `string` | `undefined` | Encryption passphrase |
 | `vaultPath` | `string` | `~/.ows` | Custom vault directory root |
+| `scheme` | `string` | `undefined` | The one signing scheme the key is made for. On Midnight `midnight:account:grant:auth:v1` (the default) or `midnight:account:auth:v1` |
 
 **Returns:** `WalletInfo`
 

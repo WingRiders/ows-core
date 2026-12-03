@@ -99,6 +99,11 @@ enum WalletCommands {
         /// else
         #[arg(long, value_name = "CHAIN:NETWORK:ADDRESS", requires = "key")]
         bind: Option<String>,
+        /// With --key: the one signing scheme the key is made for, which never changes. On Midnight
+        /// midnight:account:grant:auth:v1 (MIP-0033 grants, the default) or midnight:account:auth:v1
+        /// (a contract that gates its circuits by MIP-0013)
+        #[arg(long, value_name = "SCHEME", requires = "key")]
+        scheme: Option<String>,
     },
     /// Import an existing wallet from a mnemonic or private key
     Import {
@@ -429,8 +434,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 show_mnemonic,
                 key,
                 bind,
+                scheme,
             } => match key.zip(bind) {
-                Some((curve, bind)) => commands::wallet::create_key_only(&name, curve, &bind),
+                Some((curve, bind)) => {
+                    commands::wallet::create_key_only(&name, curve, &bind, scheme.as_deref())
+                }
                 None => commands::wallet::create(&name, words, show_mnemonic),
             },
             WalletCommands::Import {
@@ -564,5 +572,8 @@ mod tests {
         let unbound = create(&["--key", "jubjub"]).unwrap_err().to_string();
         assert!(unbound.contains("--bind"), "{unbound}");
         assert!(create(&["--bind", bind]).is_err());
+        let scheme = ["--scheme", "midnight:account:auth:v1"];
+        assert!(create(&[&["--key", "jubjub", "--bind", bind][..], &scheme].concat()).is_ok());
+        assert!(create(&scheme).is_err());
     }
 }

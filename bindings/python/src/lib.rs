@@ -45,15 +45,18 @@ fn create_wallet(
 
 /// Create a key-only wallet: one random key on `curve` (`jubjub`), no mnemonic and no accounts,
 /// never exportable. `bind`, the `<chain>:<network>:<address>` the key is made for, is stored with
-/// it; a Midnight key signs only for the account and network it is bound to.
+/// it; a Midnight key signs only for the account and network it is bound to. `scheme` is the one
+/// signing scheme the key is made for: on Midnight `midnight:account:grant:auth:v1`, the default, or
+/// `midnight:account:auth:v1`.
 #[pyfunction]
-#[pyo3(signature = (name, curve, bind, passphrase=None, vault_path_opt=None))]
+#[pyo3(signature = (name, curve, bind, passphrase=None, vault_path_opt=None, scheme=None))]
 fn create_key_only_wallet(
     name: &str,
     curve: &str,
     bind: &str,
     passphrase: Option<&str>,
     vault_path_opt: Option<String>,
+    scheme: Option<&str>,
 ) -> PyResult<PyObject> {
     let curve = curve
         .parse::<ows_core::KeyCurve>()
@@ -62,6 +65,7 @@ fn create_key_only_wallet(
         name,
         curve,
         bind,
+        scheme,
         passphrase,
         vault_path(vault_path_opt).as_deref(),
     )

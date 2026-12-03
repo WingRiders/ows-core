@@ -50,7 +50,21 @@ fn evaluate_rule(rule: &PolicyRule, policy_id: &str, ctx: &PolicyContext) -> Pol
         PolicyRule::AllowedTypedDataContracts { contracts } => {
             eval_allowed_typed_data_contracts(policy_id, contracts, ctx)
         }
+        PolicyRule::AllowedTypedDataDomains { domains } => {
+            eval_allowed_typed_data_domains(policy_id, domains, ctx)
+        }
     }
+}
+
+/// Whether one of `policies` lists `domain` in an `allowed_typed_data_domains` rule.
+pub fn lists_typed_data_domain(policies: &[Policy], domain: &str) -> bool {
+    policies
+        .iter()
+        .flat_map(|policy| &policy.rules)
+        .any(|rule| match rule {
+            PolicyRule::AllowedTypedDataDomains { domains } => domains.iter().any(|d| d == domain),
+            _ => false,
+        })
 }
 
 fn eval_allowed_chains(policy_id: &str, chain_ids: &[String], ctx: &PolicyContext) -> PolicyResult {
@@ -79,6 +93,24 @@ fn eval_expires_at(policy_id: &str, timestamp: &str, ctx: &PolicyContext) -> Pol
                 ctx.timestamp, timestamp
             ),
         ),
+    }
+}
+
+fn eval_allowed_typed_data_domains(
+    policy_id: &str,
+    domains: &[String],
+    ctx: &PolicyContext,
+) -> PolicyResult {
+    let Some(typed_data) = &ctx.typed_data else {
+        return PolicyResult::allowed();
+    };
+    match &typed_data.domain_name {
+        None => PolicyResult::denied(
+            policy_id,
+            "typed data has no domain name but policy requires one",
+        ),
+        Some(name) if domains.contains(name) => PolicyResult::allowed(),
+        Some(_) => PolicyResult::denied(policy_id, "typed data domain not in allowed list"),
     }
 }
 
@@ -717,6 +749,35 @@ mod tests {
             raw_json: "{}".into(),
             chain_extra: None,
         }
+    }
+
+    /// A domain is listed whole and as written, on any chain; signing that is no typed data passes.
+    #[test]
+    fn allowed_typed_data_domains_denies_a_domain_it_does_not_list() {
+        let rule = |domains: &[&str]| {
+            policy_with_rules(
+                "domains",
+                vec![PolicyRule::AllowedTypedDataDomains {
+                    domains: domains.iter().map(|d| d.to_string()).collect(),
+                }],
+            )
+        };
+        assert!(evaluate_policies(&[rule(&[])], &base_context()).allow);
+
+        let mut ctx = base_context();
+        ctx.typed_data = Some(typed_data_context(None));
+        assert!(evaluate_policies(&[rule(&["Other", "Permit2"])], &ctx).allow);
+        for unlisted in [&[][..], &["permit2"], &["Permit"], &["Permit2 "]] {
+            let result = evaluate_policies(&[rule(unlisted)], &ctx);
+            assert!(!result.allow, "{unlisted:?}");
+            assert_eq!(result.policy_id.as_deref(), Some("domains"));
+        }
+        // Every policy of a token has to allow the request, so each list has to name the domain.
+        assert!(!evaluate_policies(&[rule(&["Permit2"]), rule(&["Other"])], &ctx).allow);
+
+        ctx.typed_data.as_mut().unwrap().domain_name = None;
+        let nameless = evaluate_policies(&[rule(&["Permit2"])], &ctx);
+        assert!(nameless.reason.unwrap().contains("no domain name"));
     }
 
     #[test]

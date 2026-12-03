@@ -35,6 +35,7 @@ ows wallet create --name "my-wallet"
 | `--words <12\|24>` | Mnemonic word count (default: 12) |
 | `--key <CURVE>` | Create a key-only wallet instead: one fresh key on this curve (`jubjub`), no mnemonic, no accounts. Needs `--bind` |
 | `--bind <CHAIN:NETWORK:ADDRESS>` | With `--key`, which needs it: what the key is made for, in the style of CAIP-10, e.g. `midnight:preview:<account>` |
+| `--scheme <SCHEME>` | With `--key`: the one signing scheme the key is made for, which never changes. On Midnight `midnight:account:grant:auth:v1` (MIP-0033 grants, the default) or `midnight:account:auth:v1` (a contract that gates its circuits by MIP-0013) |
 
 With `--key`, OWS draws one key in the vault instead of a mnemonic. The wallet derives no accounts and is created not exportable: no command returns its key, and no import replaces it. `--bind` stores what the key is made for with it, as given; the chain's signer refuses to sign for anything else (see [Midnight](midnight.md#key-only-jubjub-wallets-and-mip-0033-grants)). A binding that signer would never sign for is refused, and no wallet is created: a chain other than Midnight, or an address that is not an account contract (64 hex digits). It prints, labels padded to 13 columns:
 
@@ -129,7 +130,6 @@ Secured: ✓ (encrypted)
   Bind: midnight:preview:7a1ec0de…c09d
   Signs: midnight:account:grant:request:v1
   Signs: midnight:account:grant:auth:v1
-  Signs: midnight:account:auth:v1
 Created: 2026-11-30T10:00:00+00:00
 ```
 
@@ -360,7 +360,7 @@ An **authorisation request** is the call a contract's gated circuit checks a sig
  "witnesses": [], "nonce": "0"}
 ```
 
-`account` must be the binding's account. `circuit` names the circuit, or the grant's operation; OWS composes the tag `<scheme>:<circuit>` itself. `args` are the circuit's signed arguments in declaration order and `witnesses` the values its witnesses return, each `{"type", "value"}` for a primitive (`Bytes<n>`, `Uint<n>`, `ContractAddress`, `UserAddress`, `ZswapCoinPublicKey`, `JubjubPoint`) or `{"type": "<struct>", "fields": […]}`. A grant withdrawal (`withdraw_unshielded`, `withdraw_shielded`, `withdraw_shielded_to_contract`) is refused unless its values have exactly its operation's types ([the table](midnight.md#what-it-signs)); any other circuit's typing is not checked. OWS signs the scheme's challenge (MIP-0013 §5.1, or MIP-0033 §6.3, which adds the grant id and issue time after the key) and prints the 104-byte signature `R.x ‖ R.y ‖ s ‖ u64le(grind_nonce)` as 208 hex digits. With `--json`:
+`scheme` must be the one the wallet's key was made for, and `account` the binding's account. `circuit` names the circuit, or the grant's operation; OWS composes the tag `<scheme>:<circuit>` itself. `args` are the circuit's signed arguments in declaration order and `witnesses` the values its witnesses return, each `{"type", "value"}` for a primitive (`Bytes<n>`, `Uint<n>`, `ContractAddress`, `UserAddress`, `ZswapCoinPublicKey`, `JubjubPoint`) or `{"type": "<struct>", "fields": […]}`. A grant withdrawal (`withdraw_unshielded`, `withdraw_shielded`, `withdraw_shielded_to_contract`) is refused unless its values have exactly its operation's types ([the table](midnight.md#what-it-signs)), and any other grant operation is refused. A MIP-0013 circuit's typing is not checked, so a token signs one only when a policy of it lists the tag ([`allowed_typed_data_domains`](03-policy-engine.md#allowed_typed_data_domains)). OWS signs the scheme's challenge (MIP-0013 §5.1, or MIP-0033 §6.3, which adds the grant id and issue time after the key) and prints the 104-byte signature `R.x ‖ R.y ‖ s ‖ u64le(grind_nonce)` as 208 hex digits. With `--json`:
 
 ```json
 {

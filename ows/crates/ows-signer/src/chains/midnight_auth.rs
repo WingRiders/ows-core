@@ -12,10 +12,11 @@
 //! `<scheme>:<circuit>` and hashes it into the DST itself, so it never takes DST bytes or a hashed
 //! tag. Everything after the scheme's fixed members, the arguments and the witness values, is the
 //! caller's, each value typed for its width. Those types are not signed, only the bytes they lay
-//! out: for MIP-0033's three grant withdrawals OWS holds the circuit's types and refuses others
-//! ([`known`]), and any other circuit's typing is the caller's word. The challenge is encoded through
-//! the ledger's own field-aligned encoder and ground below r_J (MIP-0013 §5.2) so the in-circuit
-//! scalar cast is canonical. A JubJub key signs it in the ground form.
+//! out: for MIP-0033's three grant withdrawals OWS holds the circuit's types and refuses others, and
+//! any other grant operation with them ([`known`]). A MIP-0013 circuit's typing is the caller's word.
+//! The challenge is encoded through the ledger's own field-aligned encoder and ground below r_J
+//! (MIP-0013 §5.2) so the in-circuit scalar cast is canonical. A JubJub key signs it in the ground
+//! form.
 
 use midnight_base_crypto::fab::{
     AlignedValue, Alignment, AlignmentAtom, AlignmentSegment, Value as FabValue, ValueAtom,
@@ -170,9 +171,9 @@ impl AuthorisationRequest {
     /// `ContractAddress`, `UserAddress`, `ZswapCoinPublicKey`, `JubjubPoint`) or
     /// `{"type":"<struct name>","fields":[…]}` for a struct. Unknown, missing or repeated members are
     /// refused, as are another scheme's members, any scheme but the two, a circuit or struct name
-    /// that is not an identifier, and a MIP-0033 grant withdrawal whose values are not in its
-    /// operation's types. A refusal says what was expected and at which member, and quotes nothing of
-    /// the request.
+    /// that is not an identifier, a grant operation OWS holds no types of, and a grant withdrawal whose
+    /// values are not in its operation's types. A refusal says what was expected and at which member,
+    /// and quotes nothing of the request.
     pub fn parse(json: &str) -> Result<Self, SignerError> {
         let request = RequestJson::parse(json)?;
         // A grant's id and issue time, and the nonce that closes either scheme's challenge.
@@ -224,8 +225,12 @@ impl AuthorisationRequest {
         };
         let witnesses = encode_values(&request.witnesses, "witnesses", 0, &mut values)?;
         let layout = Layout::of(scheme.name(), &request.circuit);
-        if let Some(layout) = layout {
-            layout.check(&args, &witnesses)?;
+        match layout {
+            Some(layout) => layout.check(&args, &witnesses)?,
+            // MIP-0033 fixes the operations: one OWS holds no layout for is refused, not signed on
+            // the caller's word.
+            None if grant.is_some() => return Err(known::unknown_operation()),
+            None => {}
         }
         tail.extend(&values);
         tail.uint(64, nonce.into());
@@ -272,9 +277,9 @@ impl AuthorisationRequest {
         &self.witnesses
     }
 
-    /// Whether the arguments and witness values are typed as the circuit types them: true for a
-    /// MIP-0033 grant withdrawal, whose layout OWS holds and has checked. False for every other
-    /// circuit, where the request's typing is one way to cut [`Self::signed_bytes`] and nothing says
+    /// Whether the arguments and witness values are typed as the circuit types them: true under
+    /// MIP-0033's grant scheme, whose operations OWS holds the layouts of and has checked. False under
+    /// MIP-0013's, where the request's typing is one way to cut [`Self::signed_bytes`] and nothing says
     /// it is the contract's.
     pub fn types_checked(&self) -> bool {
         self.types_checked

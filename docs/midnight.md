@@ -1672,8 +1672,11 @@ OWS_PASSPHRASE="$TOKEN" ows sign message --wallet treasury-agent --chain midnigh
 # → { "signature": "<208 hex: R.x ‖ R.y ‖ s ‖ u64le(grind_nonce)>",
 #     "scheme": "midnight:account:grant:auth:v1", "public_key": "<128 hex>",
 #     "fields": { "pk": …, "sigR": …, "sigS": …, "grindNonce": … } }
-OWS_PASSPHRASE="$TOKEN" ows sign message --wallet treasury-agent --chain midnight:preview --json \
-  --typed-data auth.json
+
+# For a contract that gates its circuits by MIP-0013, a key made for that scheme
+ows wallet create --name dex-agent --key jubjub --bind midnight:preview:<contract> \
+  --scheme midnight:account:auth:v1
+ows sign message --wallet dex-agent --chain midnight:preview --json --typed-data auth.json
 # → the same, with "scheme": "midnight:account:auth:v1"
 ```
 
@@ -1701,19 +1704,26 @@ safety net, not a security boundary: the withdrawal bytes already name the accou
 enforces the grant, but the binding stops a swapped draft, or one key becoming grantee on several
 accounts, which would widen what one leaked token reaches.
 
+`--scheme` is the one authorisation scheme the key signs under, fixed when it is made and stored with
+it. Without it the key is a grant key, `midnight:account:grant:auth:v1`: it signs the grant request and
+the grant operations, and never `midnight:account:auth:v1`, whose tags on a Passport account are the
+device circuits (`add_device` among them). With `--scheme midnight:account:auth:v1` the key is for a
+contract that gates its circuits by MIP-0013, and signs nothing of a grant. Any other scheme makes no
+key. There is no command that changes a key's scheme: another use takes another key.
+
 The public key travels as 128 lowercase hex digits, `x ‖ y`, each a 32-byte little-endian field
 element (MIP-0033 §3.4). Its fingerprint is the first and last 8 of those digits in groups of four,
 `3f9a 07c2 … e41b c21e`: MIP-0033 asks for a short fingerprint without defining one, and this is
 OWS's proposal. `wallet list` shows the public key, the fingerprint and the binding without a
 credential.
 
-It also lists what the key signs, as the domains the MIPs name: `midnight:account:grant:request:v1`
-(MIP-0033 §9.2), then the two authorisation schemes, `midnight:account:grant:auth:v1` (MIP-0033's
-grant withdrawals) and `midnight:account:auth:v1` (MIP-0013), to each of which a call appends its
-circuit or operation. This is the capability the
+It also lists what the key signs, as the domains the MIPs name. A grant key:
+`midnight:account:grant:request:v1` (MIP-0033 §9.2) and `midnight:account:grant:auth:v1` (MIP-0033's
+grant withdrawals). A key made for MIP-0013: `midnight:account:auth:v1`. To the last two a call appends
+its operation or circuit. This is the capability the
 Passport SDK reads before it asks: a listed domain is one OWS signs, and a later version of a form is
 a new string, listed only once OWS signs it. The Midnight signer computes the list from the key's
-curve and binding; nothing about it is stored, and a key bound to nothing lists none
+curve, binding and scheme; the list itself is not stored, and a key bound to nothing lists none
 (`wallet list --json`, `getWallet().key.signs` in the bindings).
 
 ### What it signs
@@ -1735,8 +1745,8 @@ relays, EIP-712, funding and balances.
   It prints the request, the proof `{"type":"signature","key_signature":"<192 hex>"}`, the
   fingerprint and `expires in 600 s`. A request that expired is signed again.
 - **An in-circuit authorisation.** `sign message --typed-data` with an authorisation request, the
-  call a contract's gated circuit will check a signature for. OWS signs two schemes and no other,
-  each laying the challenge out as its MIP fixes it:
+  call a contract's gated circuit will check a signature for. OWS signs two schemes and no other, a
+  key the one it was made for, each laying the challenge out as its MIP fixes it:
 
   | `scheme` | MIP | Its own members | Challenge |
   |---|---|---|---|
@@ -1801,16 +1811,24 @@ relays, EIP-712, funding and balances.
   challenges with other arguments, and are not checked. The tag is signed, so a withdrawal sent under
   another name gives a signature no withdrawal circuit accepts.
 
-  These three tags are the only typed ones. Any other is signed with its typing unchecked, which the
-  policy is told (`types_checked` false, below), so a policy cuts `signed_bytes` itself or denies. That
-  includes Passport's fourth grant withdrawal, `midnight:account:grant:auth:v1:withdraw_unshielded_ct`
-  (an unshielded withdrawal to a contract): its name is close to a typed one, its types are the
-  caller's word.
+  **The grant scheme is closed.** These three tags are the only ones OWS signs under it, for the owner
+  and a token alike. An operation OWS holds no types of is refused, so a new one waits for an OWS that
+  knows it. That includes Passport's fourth grant withdrawal,
+  `midnight:account:grant:auth:v1:withdraw_unshielded_ct` (an unshielded withdrawal to a contract).
+
+  **MIP-0013's scheme is open,** since any contract may use it, and OWS holds the types of none of its
+  circuits. They are signed with their typing unchecked, and a token signs one only when a policy of
+  that token lists the tag in an
+  [`allowed_typed_data_domains`](03-policy-engine.md#allowed_typed_data_domains) rule. A token whose
+  policies list no such tag, or that has no policy, signs none, and no script is asked. The policy that
+  lists a tag is told the types are unchecked (`types_checked` false, below), and cuts `signed_bytes`
+  itself or denies. The owner runs no policy and needs no list.
 
 ### Owner and token
 
-OWS does not split what the owner and a token may sign. The owner's passphrase skips policies, as
-on any OWS wallet; a token runs its policies first. Rules about the key itself, its binding and no
+OWS splits what the owner and a token may sign in one place: a token needs a policy that lists the tag
+of a circuit whose types OWS does not hold. The owner's passphrase skips policies, as on any OWS
+wallet; a token runs its policies first. Rules about the key itself, its binding, its scheme and no
 export or import, bind both. Keeping an agent from asking for grants is its token's policy, which
 sees a grant request as `primary_type` `GrantRequest`, and an authorisation as the circuit or
 operation it authorises under its tag.
@@ -1854,9 +1872,9 @@ they reach the policy as the caller wrote them, and a policy that allows grant r
 values that are not in plain form (hex lowercase without `0x`, integers as decimal strings without
 leading zeros).
 
-With `types_checked` true (the three grant withdrawals) a policy reads a value by its position under
+With `types_checked` true (every grant withdrawal) a policy reads a value by its position under
 the tag: under `midnight:account:grant:auth:v1:withdraw_shielded`, `args[2]` is the amount. With
-`types_checked` false it MUST NOT judge `args` or `witnesses` on their own: it cuts `signed_bytes`
+`types_checked` false (every MIP-0013 circuit) it MUST NOT judge `args` or `witnesses` on their own: it cuts `signed_bytes`
 itself by the layout of the circuit it knows, or denies. `signed_bytes` is the hex of the arguments
 and then the witness values end to end, each at its width, integers little-endian, a point as `x ‖ y`
 little-endian; it is the same for every typing of one signature. See

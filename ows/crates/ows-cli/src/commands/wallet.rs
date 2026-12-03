@@ -37,11 +37,16 @@ pub fn create(name: &str, words: u32, show_mnemonic: bool) -> Result<(), CliErro
     Ok(())
 }
 
-/// `ows wallet create --key <curve> --bind <chain>:<network>:<address>`: a key-only wallet,
-/// printed as its name, its key's curve, its binding and its key's fingerprint, labels padded to 13
-/// columns.
-pub fn create_key_only(name: &str, curve: ows_core::KeyCurve, bind: &str) -> Result<(), CliError> {
-    let info = ows_lib::create_key_only_wallet(name, curve, bind, None, None)?;
+/// `ows wallet create --key <curve> --bind <chain>:<network>:<address> [--scheme <scheme>]`: a
+/// key-only wallet, printed as its name, its key's curve, its binding and its key's fingerprint,
+/// labels padded to 13 columns.
+pub fn create_key_only(
+    name: &str,
+    curve: ows_core::KeyCurve,
+    bind: &str,
+    scheme: Option<&str>,
+) -> Result<(), CliError> {
+    let info = ows_lib::create_key_only_wallet(name, curve, bind, scheme, None, None)?;
     audit::log_key_only_wallet_created(&info);
 
     let key = info.key.as_ref().expect("a key-only wallet lists its key");

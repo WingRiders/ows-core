@@ -140,7 +140,9 @@ pub fn create_wallet(
 
 /// Create a key-only wallet: one random key on `curve` (`jubjub`), no mnemonic and no accounts,
 /// never exportable. `bind`, the `<chain>:<network>:<address>` the key is made for, is stored with
-/// it; a Midnight key signs only for the account and network it is bound to.
+/// it; a Midnight key signs only for the account and network it is bound to. `scheme` is the one
+/// signing scheme the key is made for: on Midnight `midnight:account:grant:auth:v1`, the default, or
+/// `midnight:account:auth:v1`.
 #[napi]
 pub fn create_key_only_wallet(
     name: String,
@@ -148,6 +150,7 @@ pub fn create_key_only_wallet(
     bind: String,
     passphrase: Option<String>,
     vault_path_opt: Option<String>,
+    scheme: Option<String>,
 ) -> Result<WalletInfo> {
     let curve = curve
         .parse::<ows_core::KeyCurve>()
@@ -156,6 +159,7 @@ pub fn create_key_only_wallet(
         &name,
         curve,
         &bind,
+        scheme.as_deref(),
         passphrase.as_deref(),
         vault_path(vault_path_opt).as_deref(),
     )

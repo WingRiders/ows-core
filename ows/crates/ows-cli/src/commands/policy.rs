@@ -76,6 +76,9 @@ pub fn show(id: &str) -> Result<(), CliError> {
                 ows_core::PolicyRule::AllowedTypedDataContracts { contracts } => {
                     format!("  allowed_typed_data_contracts: {}", contracts.join(", "))
                 }
+                ows_core::PolicyRule::AllowedTypedDataDomains { domains } => {
+                    format!("  allowed_typed_data_domains: {}", domains.join(", "))
+                }
             };
             println!("{desc}");
         }

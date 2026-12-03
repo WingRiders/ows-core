@@ -116,6 +116,7 @@ A key-only wallet holds one key on a named curve, drawn in the vault from OS ran
 | `curve` | string | yes | The key's curve. `jubjub`: Midnight's in-circuit curve |
 | `public_key` | string | yes | The public key in its curve's wire form, lowercase hex. For JubJub, `x ‖ y`, each a 32-byte little-endian field element (128 hex digits) |
 | `bind` | string | no | What the key was made for, `<chain>:<network>:<address>` in the style of CAIP-10, stored as given. The chain's signer checks it when the wallet is created, by the rule it signs by, and refuses to sign for anything else. OWS creates no key without one, and signs nothing with a record that has none |
+| `scheme` | string | no | The one signing scheme the key was made for, stored as given and never changed. The chain's signer checks it as it checks the binding. Midnight reads a record without one as a grant key, `midnight:account:grant:auth:v1` |
 
 Everything in the record is readable without a credential, as a wallet's addresses are.
 

@@ -216,6 +216,17 @@ pub trait ChainSigner: Send + Sync {
         Vec::new()
     }
 
+    /// Whether a token signs the typed data `context` describes only when one of its policies lists
+    /// its domain ([`ows_core::PolicyRule::AllowedTypedDataDomains`]): true where this signer cannot
+    /// check the types the request gives its values, so a policy that reads them could be misled.
+    /// The owner, who runs no policy, is not held to it.
+    ///
+    /// The default is false: what a signer describes is what it signs.
+    fn typed_data_needs_listing(&self, context: &TypedDataContext) -> bool {
+        let _ = context;
+        false
+    }
+
     /// Whether [`ChainSigner::make_transaction_context`] needs an RPC URL to do its work.
     /// True for chains that resolve state the transaction only references (Cardano's input
     /// UTxOs); callers resolve the chain's configured endpoint before the policy pass when
