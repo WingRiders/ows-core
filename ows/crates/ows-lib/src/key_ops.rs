@@ -132,15 +132,16 @@ pub fn sign_with_api_key(
         },
         vault_path,
     )?;
-    let signable = signer.extract_signable_bytes(&signable_tx)?;
+    let signable = signer.extract_signable_bytes(&signable_tx.bytes)?;
     let output = signer.sign_transaction(key.expose(), signable)?;
     let transaction =
-        crate::ops::signed_transaction_hex(chain, signer.as_ref(), &signable_tx, &output)?;
+        crate::ops::signed_transaction_hex(chain, signer.as_ref(), &signable_tx.bytes, &output)?;
 
     Ok(crate::types::SignResult {
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction,
+        passed_through: signable_tx.passed_through,
     })
 }
 
@@ -224,6 +225,7 @@ pub fn sign_nep413_message_with_api_key(
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction: None,
+        passed_through: false,
     })
 }
 
@@ -263,6 +265,7 @@ pub fn sign_hash_with_api_key(
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction: None,
+        passed_through: false,
     })
 }
 
@@ -351,6 +354,7 @@ pub fn sign_typed_data_with_api_key(
         signature: hex::encode(&output.signature),
         recovery_id: output.recovery_id,
         transaction: None,
+        passed_through: false,
     })
 }
 

@@ -32,6 +32,12 @@ pub struct SignResult {
     /// product is the bare `signature`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction: Option<String>,
+    /// The wallet handed the transaction back as it came: it added nothing to it and did not sign it,
+    /// so `signature` is empty and `transaction` is the caller's own transaction, sealed. Only a
+    /// Midnight transaction someone else sponsors is passed through (`payFees: false`, nothing to fund
+    /// or claim). Said outright so the caller need not compare bytes to find out; left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed_through: bool,
 }
 
 /// Byte length of a Midnight message signature's x-only BIP-340 public key prefix.
@@ -84,6 +90,7 @@ impl SignResult {
             signature,
             recovery_id,
             transaction: None,
+            passed_through: false,
         }
     }
 
@@ -93,6 +100,7 @@ impl SignResult {
             signature: encode_midnight_message_signature(pubkey, sig)?,
             recovery_id: None,
             transaction: None,
+            passed_through: false,
         })
     }
 }
@@ -185,5 +193,25 @@ mod tests {
         let r = sign_result_from_message_output(ChainType::Evm, &evm).unwrap();
         assert_eq!(r.signature, "ababab");
         assert_eq!(r.recovery_id, Some(1));
+    }
+
+    /// A passed-through transaction says so in the result; every other result leaves the field out, so
+    /// its serialized form is what it was before the field existed.
+    #[test]
+    fn sign_result_says_when_the_wallet_passed_the_transaction_through() {
+        let passed = SignResult {
+            signature: String::new(),
+            recovery_id: None,
+            transaction: Some("00".into()),
+            passed_through: true,
+        };
+        let json = serde_json::to_value(&passed).unwrap();
+        assert_eq!(json["passed_through"], true, "{json}");
+
+        let signed = SignResult::detached_signature("ab".into(), None);
+        let json = serde_json::to_value(&signed).unwrap();
+        assert!(json.get("passed_through").is_none(), "{json}");
+        let back: SignResult = serde_json::from_value(json).unwrap();
+        assert!(!back.passed_through);
     }
 }

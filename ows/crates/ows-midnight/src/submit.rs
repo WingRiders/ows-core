@@ -124,9 +124,14 @@ fn append_balance_overspend_hint(msg: &mut String) {
         || msg.contains("BalanceCheckOverspend")
     {
         msg.push_str(&format!(
-            "\n\nLedger error {LEDGER_BALANCE_CHECK_OVERSPEND} (BalanceCheckOverspend): the tx is \
-             cryptographically valid but not ledger-balanced. Swap-style makeIntent offers must be \
-             completed via balanceSealedTransaction before submit."
+            "\n\nLedger error {LEDGER_BALANCE_CHECK_OVERSPEND} (BalanceCheckOverspend): a segment \
+             spends more than it takes in once the node charges the DUST fee. OWS checks the value \
+             balance before it submits, so for a transaction it balanced this is the fee: the DUST \
+             section paid less than the fee the node charged at admission. The fee may have been \
+             sized too short, or prices may have risen since (fees are re-priced every block): build \
+             the transaction again, or retry once more DUST has accrued if the wallet is short of \
+             it. A swap-style makeIntent offer is imbalanced by design and must be completed via \
+             balanceSealedTransaction instead."
         ));
     }
 }
@@ -533,6 +538,7 @@ mod tests {
         let mut msg = "submit failed: Custom error: 138".to_string();
         append_balance_overspend_hint(&mut msg);
         assert!(msg.contains("BalanceCheckOverspend"));
+        assert!(msg.contains("prices may have risen"));
 
         let mut msg = "InputNotInUtxos".to_string();
         append_input_not_in_utxos_hint(&mut msg);

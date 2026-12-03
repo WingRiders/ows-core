@@ -68,7 +68,7 @@ pub fn run(
             ows_lib::sign_encode_and_broadcast(
                 key.expose(),
                 chain_str,
-                &signable_tx,
+                &signable_tx.bytes,
                 rpc_url_override,
             )?
         }

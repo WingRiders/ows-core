@@ -117,6 +117,21 @@ impl ConnectorPlan {
             }
         }
     }
+
+    /// Whether [`authorize`](Self::authorize) hands the transaction back as it came, the wallet adding
+    /// nothing to it and signing nothing for it. Only a `balanceUnsealedTransaction` someone else
+    /// sponsors does (`payFees: false`, nothing to fund or claim); every other method builds or
+    /// completes a transaction with something of the wallet's in it. Said here so the caller can tell
+    /// its consumer outright, rather than leave it to compare the bytes.
+    pub fn passes_through(&self) -> bool {
+        match self {
+            ConnectorPlan::BalanceUnsealed(plan) => plan.passes_through(),
+            ConnectorPlan::MakeTransfer(_)
+            | ConnectorPlan::MakeIntent(_)
+            | ConnectorPlan::BalanceSealedMerge(_) => false,
+        }
+    }
+
     /// The wallet-relative net movement authorizing this plan will have — the view the policy seam gates
     /// on, computed before any bearer instrument is built — grouped by the transaction segment each piece
     /// occurs in: `0` guaranteed (always executed), `>= 1` fallible (executed in order, may fail).
@@ -167,9 +182,7 @@ impl ConnectorPlan {
             ConnectorPlan::MakeTransfer(_) | ConnectorPlan::MakeIntent(_) => Ok(Vec::new()),
             // The taker's complement is a plain `makeIntent` and carries none; the contracts of a merge
             // are the sealed maker's, which survive the merge into the submitted transaction.
-            ConnectorPlan::BalanceSealedMerge(merge) => {
-                balance_sealed::maker_contracts(merge.maker_tx(), &wallet)
-            }
+            ConnectorPlan::BalanceSealedMerge(merge) => merge.contracts(&wallet),
         }
     }
 

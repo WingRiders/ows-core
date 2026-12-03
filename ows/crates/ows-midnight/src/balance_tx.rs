@@ -23,12 +23,11 @@ use midnight_coin_structure::coin::{
     UserAddress, NIGHT,
 };
 use midnight_ledger::dust::{
-    DustActions, DustLocalState, DustPublicKey, DustRegistration, DustSpend,
-    INITIAL_DUST_PARAMETERS,
+    DustActions, DustLocalState, DustPublicKey, DustRegistration, INITIAL_DUST_PARAMETERS,
 };
 use midnight_ledger::structure::{
-    Intent, LedgerParameters, ProofKind, ProofMarker, StandardTransaction, Transaction,
-    UnshieldedOffer, UtxoOutput, UtxoSpend,
+    Intent, LedgerParameters, ProofMarker, StandardTransaction, Transaction, UnshieldedOffer,
+    UtxoOutput, UtxoSpend,
 };
 use midnight_ledger::structure::{Signature as MnSig, SignatureVerifyingKey};
 use midnight_serialize::{
@@ -49,16 +48,18 @@ use transient_crypto::proofs::Proof as ZswapProof;
 use ows_core::policy::TransactionEffect;
 use ows_core::sync_cache::SyncCacheScope;
 
-use crate::contracts::{contract_interactions, ContractInteraction};
+use crate::contracts::{contract_interactions, CallFacts, ContractInteraction, Disclosures};
 use crate::policy_context::{DustRegistrationContext, FeeContext};
 use crate::UnshieldedUtxo;
 
 mod fee_sizing;
+#[cfg(test)]
+pub(crate) use fee_sizing::size_merge_dust_from;
 pub(crate) use fee_sizing::{
     size_merge_dust_fee, size_merge_registration_fee, splice_mock_shielded_for_sizing,
     MergeDustFee, MergeRegistrationFee,
 };
-use fee_sizing::{DustFeeContext, DustFeePlan, RegistrationFee};
+use fee_sizing::{DustFeeContext, DustFeePlan, RegistrationSizing};
 
 type TxProven = Transaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>;
 
@@ -911,6 +912,17 @@ pub(super) struct ShieldedFundingPlan {
 /// in the signer.
 pub struct BalancedPlan {
     base: StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
+    /// What the wallet adds to the transaction, or `None` when the transaction asks nothing of it: no
+    /// value to fund or claim, and its fees paid by someone else (`payFees: false`) — a sponsored
+    /// transaction, which the wallet passes through untouched and signs nothing for.
+    contribution: Option<Contribution>,
+    /// What the wallet established about the transaction's calls for the policy pass.
+    facts: CallFacts,
+}
+
+/// The wallet's part of a [`BalancedPlan`]: its inputs, change and claims, folded into one intent (and
+/// per-segment fallible offers), its shielded funding, and the DUST fee.
+struct Contribution {
     seg_id: u16,
     intent_in: Intent<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
     unshielded_offer: UnshieldedOffer<MnSig, InMemoryDB>,
@@ -920,6 +932,7 @@ pub struct BalancedPlan {
     intent_ttl: Timestamp,
     shielded: Option<ShieldedFundingPlan>,
     dust: DustFeePlan,
+    /// The wallet's fallible NIGHT consolidation, beside the transaction rather than in it.
     consolidation: Option<Consolidation>,
     /// The dust registrations the dapp's transaction carries, which the wallet signs as they are.
     carried_registrations: Vec<CarriedRegistration>,
@@ -960,21 +973,33 @@ impl BalancedPlan {
         );
         // The wallet funds unshielded tokens through the guaranteed offer (segment 0) and any
         // per-segment fallible offer; each keeps its own segment so the policy can tell guaranteed
-        // from fallible movement.
-        let mut offers = vec![(0u16, &self.unshielded_offer)];
-        offers.extend(
-            self.fallible_offers
-                .iter()
-                .map(|(seg, offer)| (*seg, offer)),
-        );
-        // The consolidation nets to zero when it pays the wallet back, as it is built to; counted all
-        // the same, so one that did not would show as an outflow.
-        offers.extend(self.consolidation.iter().map(|c| (c.segment, &c.offer)));
-        let shielded_plans = self
-            .shielded
-            .as_ref()
-            .map(|funding| funding.plans.as_slice())
-            .unwrap_or(&[]);
+        // from fallible movement. A transaction the wallet passes through moves none of its value.
+        let mut offers = Vec::new();
+        let mut shielded_plans: &[ShieldedSpendPlan] = &[];
+        let mut dust_outflow = 0;
+        if let Some(contribution) = &self.contribution {
+            offers.push((0u16, &contribution.unshielded_offer));
+            offers.extend(
+                contribution
+                    .fallible_offers
+                    .iter()
+                    .map(|(seg, offer)| (*seg, offer)),
+            );
+            // The consolidation nets to zero when it pays the wallet back, as it is built to; counted
+            // all the same, so one that did not would show as an outflow.
+            offers.extend(
+                contribution
+                    .consolidation
+                    .iter()
+                    .map(|c| (c.segment, &c.offer)),
+            );
+            shielded_plans = contribution
+                .shielded
+                .as_ref()
+                .map(|funding| funding.plans.as_slice())
+                .unwrap_or(&[]);
+            dust_outflow = contribution.dust.dust_outflow();
+        }
         // Shielded receipts the dapp routes to the wallet — the inflow the wallet's own funding plan
         // (spent coins + self-change) does not carry. Recognized here by trial-decrypting the base
         // offers' outputs (viewing tier, no network), keyed by the segment each offer rides: the
@@ -990,39 +1015,54 @@ impl BalancedPlan {
             &offers,
             shielded_plans,
             &shielded_inflow,
-            self.dust.dust_outflow(),
+            dust_outflow,
         )
     }
 
-    /// The contract actions the transaction being balanced carries — who it talks to, and how much each
-    /// contract declares it takes in and pays out. The counterpart the wallet-relative
-    /// [effects](Self::segment_effects) deliberately omit; the wallet's own balancing adds no contract
-    /// action, so these are entirely the dapp's.
+    /// The contract actions the transaction being balanced carries — who it talks to, what it asks of
+    /// them, and how much each contract declares it takes in and pays out. The counterpart the
+    /// wallet-relative [effects](Self::segment_effects) deliberately omit; the wallet's own balancing
+    /// adds no contract action, so these are entirely the dapp's.
     pub(crate) fn contracts(&self, wallet: &UserAddress) -> Vec<ContractInteraction> {
-        contract_interactions(self.base.actions(), wallet)
+        contract_interactions(self.base.actions(), wallet, &self.facts)
+    }
+
+    /// Whether the wallet hands the transaction back as the dapp proved it, adding nothing and signing
+    /// nothing: a sponsored transaction, with no value to fund or claim and its fees paid by someone
+    /// else.
+    pub(crate) fn passes_through(&self) -> bool {
+        self.contribution.is_none()
     }
 
     /// How the wallet pays this plan's DUST fee, and the most DUST that can take.
     pub(crate) fn fee_context(&self) -> FeeContext {
-        self.dust.fee_context()
+        self.contribution
+            .as_ref()
+            .map_or_else(FeeContext::none, |contribution| {
+                contribution.dust.fee_context()
+            })
     }
 
     /// The dust registrations the wallet signs in this plan, by intent: those the dapp's transaction
     /// carries and the wallet's own fee registration, which rides the balancing intent. Each registers
-    /// the wallet's NIGHT to the wallet's own DUST address; the balancer refuses any other.
+    /// the wallet's NIGHT to the wallet's own DUST address; the balancer refuses any other. A
+    /// transaction the wallet passes through carries none.
     pub(crate) fn dust_registrations(
         &self,
         addresses: &MidnightAddresses,
     ) -> Vec<DustRegistrationContext> {
-        let carried = self
+        let Some(contribution) = &self.contribution else {
+            return Vec::new();
+        };
+        let carried = contribution
             .carried_registrations
             .iter()
             .map(|reg| (reg.intent_id, true, 0));
-        let own_fee = self
+        let own_fee = contribution
             .dust
             .registrations()
             .into_iter()
-            .map(|reg| (self.seg_id, false, reg.allow_fee_payment));
+            .map(|reg| (contribution.seg_id, false, reg.allow_fee_payment));
         let mut out: Vec<DustRegistrationContext> = carried
             .chain(own_fee)
             .map(
@@ -1056,8 +1096,10 @@ impl BalancedPlan {
             ));
         }
         // A reused balancing intent was cloned from the mock-proven base; rebuild it from the real one.
-        if let Some(intent) = real.intents.get(&self.seg_id) {
-            self.intent_in = (*intent).clone();
+        if let Some(contribution) = &mut self.contribution {
+            if let Some(intent) = real.intents.get(&contribution.seg_id) {
+                contribution.intent_in = (*intent).clone();
+            }
         }
         self.base = real;
         Ok(())
@@ -1087,6 +1129,7 @@ impl BalancedPlan {
         let dust = DustFeePlan::Spend {
             plan: DustSpendPlan {
                 fee_dust,
+                min_spends: 1,
                 dust_ctime,
                 intent_ttl,
                 seg_id,
@@ -1097,19 +1140,22 @@ impl BalancedPlan {
         };
         BalancedPlan {
             base,
-            seg_id,
-            intent_in,
-            unshielded_offer: UnshieldedOffer {
-                inputs: vec![].into(),
-                outputs: vec![].into(),
-                signatures: vec![].into(),
-            },
-            fallible_offers,
-            intent_ttl,
-            shielded: None,
-            dust,
-            consolidation: None,
-            carried_registrations: vec![],
+            contribution: Some(Contribution {
+                seg_id,
+                intent_in,
+                unshielded_offer: UnshieldedOffer {
+                    inputs: vec![].into(),
+                    outputs: vec![].into(),
+                    signatures: vec![].into(),
+                },
+                fallible_offers,
+                intent_ttl,
+                shielded: None,
+                dust,
+                consolidation: None,
+                carried_registrations: vec![],
+            }),
+            facts: CallFacts::default(),
         }
     }
 }
@@ -1123,6 +1169,16 @@ pub(crate) fn dust_state_with_one_note(
     night_value: u128,
     ctime: Timestamp,
 ) -> DustLocalState<InMemoryDB> {
+    dust_state_with_notes(dust_seed, &[night_value], ctime)
+}
+
+/// [`dust_state_with_one_note`] for several notes, one per NIGHT value, each backed by its own NIGHT.
+#[cfg(test)]
+pub(crate) fn dust_state_with_notes(
+    dust_seed: &[u8; 32],
+    night_values: &[u128],
+    ctime: Timestamp,
+) -> DustLocalState<InMemoryDB> {
     use midnight_base_crypto::hash::HashOutput;
     use midnight_ledger::dust::{
         dust_nonce, DustGenerationInfo, DustSecretKey, InitialNonce, QualifiedDustOutput,
@@ -1132,37 +1188,43 @@ pub(crate) fn dust_state_with_one_note(
 
     let dsk = DustSecretKey::derive_secret_key(dust_seed);
     let owner = DustPublicKey::from(dsk.clone());
-    let backing_night = InitialNonce(HashOutput([7u8; 32]));
-    let event = Event {
-        source: EventSource {
-            transaction_hash: TransactionHash(HashOutput([0u8; 32])),
-            logical_segment: 0,
-            physical_segment: 0,
-        },
-        content: EventDetails::DustInitialUtxo {
-            output: QualifiedDustOutput {
-                initial_value: night_value
-                    .saturating_mul(INITIAL_DUST_PARAMETERS.night_dust_ratio as u128),
-                owner,
-                nonce: dust_nonce(&backing_night, 0, &dsk),
-                seq: 0,
-                ctime,
-                backing_night,
-                mt_index: 0,
-            },
-            generation: DustGenerationInfo {
-                value: night_value,
-                owner,
-                nonce: backing_night,
-                dtime: Timestamp::from_secs(u64::MAX),
-            },
-            generation_index: 0,
-            block_time: ctime,
-        },
-    };
+    let events: Vec<_> = night_values
+        .iter()
+        .enumerate()
+        .map(|(i, &night_value)| {
+            let backing_night = InitialNonce(HashOutput([7u8 + i as u8; 32]));
+            Event {
+                source: EventSource {
+                    transaction_hash: TransactionHash(HashOutput([i as u8; 32])),
+                    logical_segment: 0,
+                    physical_segment: 0,
+                },
+                content: EventDetails::DustInitialUtxo {
+                    output: QualifiedDustOutput {
+                        initial_value: night_value
+                            .saturating_mul(INITIAL_DUST_PARAMETERS.night_dust_ratio as u128),
+                        owner,
+                        nonce: dust_nonce(&backing_night, 0, &dsk),
+                        seq: 0,
+                        ctime,
+                        backing_night,
+                        mt_index: i as u64,
+                    },
+                    generation: DustGenerationInfo {
+                        value: night_value,
+                        owner,
+                        nonce: backing_night,
+                        dtime: Timestamp::from_secs(u64::MAX),
+                    },
+                    generation_index: i as u64,
+                    block_time: ctime,
+                },
+            }
+        })
+        .collect();
     DustLocalState::new(INITIAL_DUST_PARAMETERS)
-        .replay_events(&dsk, std::iter::once(&event))
-        .expect("replay the initial dust utxo")
+        .replay_events(&dsk, events.iter())
+        .expect("replay the initial dust utxos")
 }
 
 /// Whether two proven transactions are the same apart from their proof bytes. Compared with every
@@ -1218,6 +1280,56 @@ fn scan_shielded_inflow<P: midnight_storage::Storable<InMemoryDB>>(
         }
     }
     inflow
+}
+
+/// What the wallet establishes about the calls of a transaction it is asked to complete, for the
+/// policy pass: the arguments and coins the tooling disclosed (each checked against the transaction —
+/// a disclosure that opens nothing is refused), the coins the transaction pays the wallet itself
+/// (decrypted), and the verifier key each called contract holds on chain — refusing a call whose
+/// proof does not verify against that key, since the policy would be judging a key the transaction
+/// could only land under after the contract replaced it.
+pub(crate) fn establish_call_facts<S, B>(
+    tx: &StandardTransaction<S, ProofMarker, B, InMemoryDB>,
+    crypto_provider: &MidnightCryptoProvider,
+    indexer_url: &str,
+    disclosures: &Disclosures,
+) -> Result<CallFacts, std::io::Error>
+where
+    S: midnight_ledger::structure::SignatureKind<InMemoryDB>,
+    B: midnight_storage::Storable<InMemoryDB>
+        + midnight_ledger::structure::PedersenDowngradeable<InMemoryDB>,
+{
+    let actions: Vec<_> = tx.actions().collect();
+    let (arguments, mut coins) =
+        crate::contracts::verify_disclosures(actions.iter().cloned(), disclosures)?;
+    let mut paid_to_wallet = Vec::new();
+    if let Some(offer) = tx.guaranteed_coins.as_deref() {
+        paid_to_wallet.extend(crypto_provider.recognize_shielded_coins(offer));
+    }
+    for pair in tx.fallible_coins.iter() {
+        paid_to_wallet.extend(crypto_provider.recognize_shielded_coins(pair.deref().1.deref()));
+    }
+    for (commitment, token, value) in paid_to_wallet {
+        coins.insert(commitment, (token, value));
+    }
+    let addresses: BTreeSet<_> = actions
+        .iter()
+        .filter_map(|(_, action)| match action {
+            midnight_ledger::structure::ContractAction::Call(call) => Some(call.address),
+            _ => None,
+        })
+        .collect();
+    let operations = if addresses.is_empty() {
+        BTreeMap::new()
+    } else {
+        crate::block_on(crate::contracts::fetch_operations(indexer_url, &addresses))?
+    };
+    crate::contracts::verify_call_proofs(tx, &operations)?;
+    Ok(CallFacts {
+        operation_keys: crate::contracts::operation_keys(&operations)?,
+        arguments,
+        coins,
+    })
 }
 
 /// The wallet-relative effects authorizing a plan will have, grouped by the transaction segment they
@@ -1711,26 +1823,75 @@ fn plan_unshielded_balancing(
 /// only serve the registration: a spend paying beside them would pay fee for both, and re-creating the
 /// reserved coin resets its age, so a young coin that cannot pay yet never would while the wallet
 /// transacts.
+///
+/// When the registration was refused for its size, a spend that fails says so alongside its own
+/// reason: a wallet with no generated DUST cannot clear that wall at all, and "the fee is not covered"
+/// would send its owner after more DUST.
 fn balance_and_size_fee(
     inputs: &BalancingInputs,
     reserve: Option<&UnshieldedUtxo>,
-    register: impl Fn(&UnshieldedBalancing) -> Result<Option<RegistrationFee>, std::io::Error>,
+    register: impl Fn(&UnshieldedBalancing) -> Result<RegistrationSizing, std::io::Error>,
     spend: impl Fn(&UnshieldedBalancing) -> Result<(DustFeePlan, Timestamp), std::io::Error>,
 ) -> Result<(UnshieldedBalancing, DustFeePlan, Timestamp), std::io::Error> {
     let balancing = plan_unshielded_balancing(inputs, reserve)?;
-    if let Some(registration) = register(&balancing)? {
-        return Ok((
-            balancing,
-            DustFeePlan::Registration(registration.dust_actions),
-            registration.intent_ttl,
-        ));
-    }
+    let wall = match register(&balancing)? {
+        RegistrationSizing::Pays(registration) => {
+            let registration = *registration;
+            return Ok((
+                balancing,
+                DustFeePlan::Registration(registration.dust_actions),
+                registration.intent_ttl,
+            ));
+        }
+        RegistrationSizing::NotEnoughDust => None,
+        RegistrationSizing::Walled(refused) => Some(refused),
+    };
     let balancing = match reserve {
         Some(_) => plan_unshielded_balancing(inputs, None)?,
         None => balancing,
     };
-    let (dust, intent_ttl) = spend(&balancing)?;
+    let (dust, intent_ttl) = spend(&balancing).map_err(|e| match wall {
+        Some(refused) => err(format!(
+            "paying the DUST fee by registration: {refused}; paying it with a DUST spend instead: {e}"
+        )),
+        None => e,
+    })?;
     Ok((balancing, dust, intent_ttl))
+}
+
+/// Whether a transaction needs anything from the wallet: a shortfall to fund or a surplus to claim, in
+/// either value domain and any segment, a dust registration for it to sign, or — when the wallet pays
+/// the fees — the fee. A transaction that needs nothing is sponsored: someone else balanced it and pays
+/// for it.
+fn needs_the_wallet(
+    tx: &TxProven,
+    wallet: UserAddress,
+    paying_fees: bool,
+) -> Result<bool, std::io::Error> {
+    if paying_fees || carries_a_dust_registration(tx) {
+        return Ok(true);
+    }
+    let claims = surplus_claims(tx, wallet)?;
+    Ok(!ledger_unshielded_deficits(tx)?.is_empty()
+        || !ledger_shielded_deficits(tx)?.is_empty()
+        || !claims.guaranteed.is_empty()
+        || !claims.fallible.is_empty()
+        || !claims.shielded.is_empty())
+}
+
+/// Whether any intent of `tx` carries a dust registration. The planner accepts only one of the wallet's
+/// own NIGHT, which the wallet must sign.
+fn carries_a_dust_registration(tx: &TxProven) -> bool {
+    let Transaction::Standard(stx) = tx else {
+        return false;
+    };
+    stx.intents.iter().any(|pair| {
+        pair.deref()
+            .1
+            .dust_actions
+            .as_ref()
+            .is_some_and(|da| da.registrations.iter().next().is_some())
+    })
 }
 
 /// Plan (but do not authorize) the balancing of an already-proven (`proof,embedded-fr`) unsealed
@@ -1745,6 +1906,7 @@ fn plan_unsealed_proven_standard_tx(
     sender_addr: &str,
     tx_bytes: &[u8],
     pay_fees: bool,
+    disclosures: &Disclosures,
     scope: &SyncCacheScope,
 ) -> Result<BalancedPlan, std::io::Error> {
     let mut r: &[u8] = tx_bytes;
@@ -1763,6 +1925,24 @@ fn plan_unsealed_proven_standard_tx(
         ensure_tx_network_id_matches_chain(chain_id, &base.network_id)?;
     }
 
+    // What the policy pass will learn about the transaction's calls, established before anything else.
+    let facts = establish_call_facts(&base, crypto_provider, indexer_url, disclosures)?;
+
+    // A transaction with nothing to fund or claim, whose fees someone else pays, needs nothing from the
+    // wallet: pass it through as the dapp proved it — no inputs, no change, no signature.
+    let adding_dust = adding_dust(pay_fees, indexer_url)?;
+    if !needs_the_wallet(
+        &Transaction::Standard(base.clone()),
+        UserAddress::from(sender_vk.clone()),
+        adding_dust,
+    )? {
+        return Ok(BalancedPlan {
+            base,
+            contribution: None,
+            facts,
+        });
+    }
+
     // Claim every surplus for the wallet, then plan a shielded deficit against the wallet's own shielded
     // coins together with the shielded claims — a no-op when ledger `balance()` has neither. Pure
     // selection: no spend, no prove.
@@ -1778,7 +1958,6 @@ fn plan_unsealed_proven_standard_tx(
     // mints/withdrawals net positive and are claimed instead), reject shapes the wallet cannot authorize, and
     // fold its inputs + change into a single chosen intent (the lowest segment) while leaving the
     // others intact.
-    let adding_dust = adding_dust(pay_fees, indexer_url)?;
     let wallet_dust_address = crypto_provider
         .dust_public_key()
         .map_err(|e| err(e.to_string()))?;
@@ -2021,15 +2200,18 @@ fn plan_unsealed_proven_standard_tx(
 
     Ok(BalancedPlan {
         base,
-        seg_id,
-        intent_in,
-        unshielded_offer: offer,
-        fallible_offers,
-        intent_ttl,
-        shielded,
-        dust,
-        consolidation,
-        carried_registrations,
+        contribution: Some(Contribution {
+            seg_id,
+            intent_in,
+            unshielded_offer: offer,
+            fallible_offers,
+            intent_ttl,
+            shielded,
+            dust,
+            consolidation,
+            carried_registrations,
+        }),
+        facts,
     })
 }
 
@@ -2048,6 +2230,20 @@ pub fn authorize_proven_tx(
     vault_path: Option<&Path>,
 ) -> Result<Vec<u8>, std::io::Error> {
     let mut base = plan.base;
+    let Some(plan) = plan.contribution else {
+        // Nothing to add: hand the transaction back exactly as the dapp proved it.
+        let tx_out = Transaction::Standard(base);
+        let imbalances = tx_balance_imbalances(&tx_out)?;
+        if !imbalances.is_empty() {
+            return Err(err(format!(
+                "a transaction the wallet passes through must already balance ({})",
+                imbalances.join("; ")
+            )));
+        }
+        let mut out = Vec::new();
+        tagged_serialize(&tx_out, &mut out).map_err(|e| err(format!("serialize tx: {e}")))?;
+        return Ok(out);
+    };
 
     // Shielded: the signer builds + proves the witnesses; route each proven fragment to the offer the
     // signer bound it to — segment 0 into the guaranteed offer, segment N>=1 into `fallible_coins[N]`.
@@ -2136,6 +2332,7 @@ pub fn plan_unsealed_proven_tx(
     crypto_provider: &MidnightCryptoProvider,
     tx_bytes: &[u8],
     pay_fees: bool,
+    disclosures: &Disclosures,
     vault_path: Option<&Path>,
 ) -> Result<BalancedPlan, std::io::Error> {
     let sender_addr = crypto_provider
@@ -2156,6 +2353,7 @@ pub fn plan_unsealed_proven_tx(
         &sender_addr,
         tx_bytes,
         pay_fees,
+        disclosures,
         &scope,
     )
 }
@@ -2518,6 +2716,7 @@ mod tests {
                 &sender,
                 &bytes,
                 false,
+                &Disclosures::default(),
                 &scope,
             )
             .err()
@@ -2556,7 +2755,8 @@ mod tests {
             &vk,
             Some(own),
         )));
-        plan.carried_registrations = vec![CarriedRegistration { intent_id: 1 }];
+        plan.contribution.as_mut().unwrap().carried_registrations =
+            vec![CarriedRegistration { intent_id: 1 }];
 
         let effects = plan.segment_effects("midnight:mainnet", &provider).unwrap();
         assert!(effects.iter().all(|s| s.effects.is_empty()), "{effects:?}");
@@ -3489,7 +3689,7 @@ mod tests {
                 registered.set(registered.get() + 1);
                 assert!(with_reserve.selected.contains(&reserved));
                 assert!(with_reserve.consolidation.is_some());
-                Ok(None)
+                Ok(RegistrationSizing::NotEnoughDust)
             },
             |without_reserve| {
                 spent.set(spent.get() + 1);
@@ -3509,10 +3709,12 @@ mod tests {
             &inputs,
             Some(&reserved),
             |_| {
-                Ok(Some(RegistrationFee {
-                    dust_actions: registration.clone(),
-                    intent_ttl: Timestamp::from_secs(9),
-                }))
+                Ok(RegistrationSizing::Pays(Box::new(
+                    fee_sizing::RegistrationFee {
+                        dust_actions: registration.clone(),
+                        intent_ttl: Timestamp::from_secs(9),
+                    },
+                )))
             },
             |_| panic!("a registration that pays needs no DUST spend"),
         )
@@ -3527,7 +3729,7 @@ mod tests {
             None,
             |without_reserve| {
                 assert!(!without_reserve.selected.contains(&reserved));
-                Ok(None)
+                Ok(RegistrationSizing::NotEnoughDust)
             },
             |_| Ok((DustFeePlan::None, Timestamp::from_secs(7))),
         )
@@ -3580,6 +3782,11 @@ mod tests {
                 scope: &scope,
             })
             .unwrap();
+            let fee = match fee {
+                RegistrationSizing::Pays(fee) => Some(*fee),
+                RegistrationSizing::NotEnoughDust => None,
+                RegistrationSizing::Walled(refused) => panic!("{refused}"),
+            };
             let fee_now = fee.as_ref().map(|fee| {
                 wrap_proven_standard(
                     &base,
@@ -3697,20 +3904,27 @@ mod tests {
             .unwrap();
         let plan = BalancedPlan {
             base: base_with_intents(vec![]),
-            seg_id: 1,
-            intent_in: empty_intent_skeleton(),
-            unshielded_offer: UnshieldedOffer {
-                inputs: vec![].into(),
-                outputs: vec![].into(),
-                signatures: vec![].into(),
-            },
-            fallible_offers: vec![],
-            intent_ttl: Timestamp::from_secs(0),
-            shielded: None,
-            dust: DustFeePlan::None,
-            consolidation: None,
-            carried_registrations: vec![],
+            contribution: Some(Contribution {
+                seg_id: 1,
+                intent_in: empty_intent_skeleton(),
+                unshielded_offer: UnshieldedOffer {
+                    inputs: vec![].into(),
+                    outputs: vec![].into(),
+                    signatures: vec![].into(),
+                },
+                fallible_offers: vec![],
+                intent_ttl: Timestamp::from_secs(0),
+                shielded: None,
+                dust: DustFeePlan::None,
+                consolidation: None,
+                carried_registrations: vec![],
+            }),
+            facts: CallFacts::default(),
         };
+        assert!(
+            !plan.passes_through(),
+            "a plan the wallet balances is not reported as passed through, even one that adds little"
+        );
         let bytes = authorize_proven_tx("midnight:mainnet", &provider, plan, None).unwrap();
         let Transaction::Standard(stx) = tagged_deserialize::<TxProven>(&mut &bytes[..]).unwrap()
         else {
@@ -3812,6 +4026,7 @@ mod tests {
         let spend = DustFeePlan::Spend {
             plan: DustSpendPlan {
                 fee_dust: 42,
+                min_spends: 1,
                 dust_ctime,
                 intent_ttl: Timestamp::from_secs(3_600),
                 seg_id: 1,
@@ -3829,15 +4044,18 @@ mod tests {
         for (fee, dust) in [("spend", spend), ("registration", registration)] {
             let plan = BalancedPlan {
                 base: base.clone(),
-                seg_id: 1,
-                intent_in: dapp.clone(),
-                unshielded_offer: guaranteed.clone(),
-                fallible_offers: vec![(1, fallible.clone())],
-                intent_ttl: Timestamp::from_secs(3_600),
-                shielded: None,
-                dust,
-                consolidation: Some(consolidation.clone()),
-                carried_registrations: vec![],
+                contribution: Some(Contribution {
+                    seg_id: 1,
+                    intent_in: dapp.clone(),
+                    unshielded_offer: guaranteed.clone(),
+                    fallible_offers: vec![(1, fallible.clone())],
+                    intent_ttl: Timestamp::from_secs(3_600),
+                    shielded: None,
+                    dust,
+                    consolidation: Some(consolidation.clone()),
+                    carried_registrations: vec![],
+                }),
+                facts: CallFacts::default(),
             };
             let bytes = authorize_proven_tx("midnight:mainnet", &provider, plan, Some(&vault))
                 .unwrap_or_else(|e| panic!("{fee}: {e}"));
@@ -3905,19 +4123,22 @@ mod tests {
     ) -> BalancedPlan {
         BalancedPlan {
             base,
-            seg_id: 1,
-            intent_in: intent_with(None, None),
-            unshielded_offer: UnshieldedOffer {
-                inputs: vec![].into(),
-                outputs: vec![].into(),
-                signatures: vec![].into(),
-            },
-            fallible_offers: vec![],
-            intent_ttl: Timestamp::from_secs(0),
-            shielded: None,
-            dust: DustFeePlan::None,
-            consolidation: Some(consolidation),
-            carried_registrations: vec![],
+            contribution: Some(Contribution {
+                seg_id: 1,
+                intent_in: intent_with(None, None),
+                unshielded_offer: UnshieldedOffer {
+                    inputs: vec![].into(),
+                    outputs: vec![].into(),
+                    signatures: vec![].into(),
+                },
+                fallible_offers: vec![],
+                intent_ttl: Timestamp::from_secs(0),
+                shielded: None,
+                dust: DustFeePlan::None,
+                consolidation: Some(consolidation),
+                carried_registrations: vec![],
+            }),
+            facts: CallFacts::default(),
         }
     }
 
@@ -3992,7 +4213,9 @@ mod tests {
         plan.replace_mock_proofs(Transaction::Standard(base.clone()))
             .expect("the real transfer matches the plan");
         assert!(
-            plan.consolidation.is_some(),
+            plan.contribution
+                .as_ref()
+                .is_some_and(|c| c.consolidation.is_some()),
             "the consolidation must survive"
         );
 
@@ -4058,19 +4281,22 @@ mod tests {
     fn plan_paying(dust: DustFeePlan) -> BalancedPlan {
         BalancedPlan {
             base: base_with_intents(vec![]),
-            seg_id: 3,
-            intent_in: empty_intent_skeleton(),
-            unshielded_offer: UnshieldedOffer {
-                inputs: vec![].into(),
-                outputs: vec![].into(),
-                signatures: vec![].into(),
-            },
-            fallible_offers: vec![],
-            intent_ttl: Timestamp::from_secs(0),
-            shielded: None,
-            dust,
-            consolidation: None,
-            carried_registrations: vec![],
+            contribution: Some(Contribution {
+                seg_id: 3,
+                intent_in: empty_intent_skeleton(),
+                unshielded_offer: UnshieldedOffer {
+                    inputs: vec![].into(),
+                    outputs: vec![].into(),
+                    signatures: vec![].into(),
+                },
+                fallible_offers: vec![],
+                intent_ttl: Timestamp::from_secs(0),
+                shielded: None,
+                dust,
+                consolidation: None,
+                carried_registrations: vec![],
+            }),
+            facts: CallFacts::default(),
         }
     }
 
@@ -4125,6 +4351,7 @@ mod tests {
         let spend = plan_paying(DustFeePlan::Spend {
             plan: DustSpendPlan {
                 fee_dust: 42,
+                min_spends: 1,
                 dust_ctime: Timestamp::from_secs(0),
                 intent_ttl: Timestamp::from_secs(0),
                 seg_id: 3,
@@ -5010,6 +5237,1108 @@ mod tests {
             plan_segment_effects(&addrs(), &wallet_ua, &[(0, &offer)], &[], &[], 0)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// A real proven, unbalanced contract-call transaction — the bytes a dapp hands
+    /// `balanceUnsealedTransaction`. Built and proven on stagenet (ledger 9, compactc 0.34.0) against the
+    /// test contracts in `e2e/contract-calls/contracts/`; each one, built again fresh, was also funded by
+    /// OWS on stagenet and landed.
+    fn real_call_tx(
+        name: &str,
+    ) -> StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB> {
+        let hex_str = match name {
+            "single" => include_str!("testdata/contract_calls/single.tx.hex"),
+            "composed" => include_str!("testdata/contract_calls/composed.tx.hex"),
+            "value" => include_str!("testdata/contract_calls/value.tx.hex"),
+            "value_forward" => include_str!("testdata/contract_calls/value_forward.tx.hex"),
+            "shielded" => include_str!("testdata/contract_calls/shielded.tx.hex"),
+            other => panic!("no fixture {other}"),
+        };
+        let bytes = hex::decode(hex_str.trim()).unwrap();
+        let tx: TxProven = tagged_deserialize(&mut &bytes[..]).unwrap();
+        let Transaction::Standard(base) = tx else {
+            panic!("the fixture is a Standard transaction");
+        };
+        base
+    }
+
+    /// The single intent a fixture carries, with its segment.
+    fn only_intent(
+        base: &StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
+    ) -> (
+        u16,
+        Intent<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
+    ) {
+        let mut intents = base.intents.iter().map(|pair| {
+            let (seg, intent) = pair.deref();
+            (*seg.deref(), intent.deref().clone())
+        });
+        let only = intents.next().expect("one intent");
+        assert!(intents.next().is_none(), "exactly one intent");
+        only
+    }
+
+    /// `Payer.pay_from_wallet(NIGHT, 1)` on stagenet: the root call takes 1 NIGHT in, sends it to the
+    /// Till and drives `Till.take_unshielded`, which takes it in again. Two contracts each declare an
+    /// intake of 1 NIGHT, but the payer's payout cancels its own intake in the ledger's balance, so the
+    /// wallet is short exactly 1 NIGHT — and funding that single NIGHT balances the real transaction.
+    #[test]
+    fn a_real_composed_payment_from_the_wallet_is_funded_once_and_balances() {
+        const ONE_NIGHT: u128 = 1_000_000;
+        let base = real_call_tx("value");
+        assert_eq!(
+            ledger_unshielded_deficits(&Transaction::Standard(base.clone())).unwrap(),
+            vec![(NIGHT, ONE_NIGHT, 0)],
+            "the call tree's guaranteed section is short one NIGHT, not two"
+        );
+        assert!(surplus_claims(
+            &Transaction::Standard(base.clone()),
+            UserAddress::from(wallet_vk())
+        )
+        .unwrap()
+        .guaranteed
+        .is_empty());
+
+        let wallet = wallet_vk();
+        let pool = vec![night_pool_utxo(&sender_vk_hex(), 3 * ONE_NIGHT, 1, 0)];
+        let (offer, _) = build_unshielded_balancing_offer(
+            &pool,
+            &mut Vec::new(),
+            &wallet,
+            "sender",
+            &[(NIGHT, ONE_NIGHT)],
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let (seg, intent_in) = only_intent(&base);
+        let ttl = intent_in.ttl;
+        let balanced = wrap_proven_standard(
+            &base,
+            seg,
+            assemble_proven_intent(&offer, None, &intent_in, None, ttl),
+        );
+        assert_eq!(
+            tx_balance_imbalances(&balanced).unwrap(),
+            Vec::<String>::new(),
+            "funding the one NIGHT balances the real call tree"
+        );
+
+        let effects = plan_segment_effects(
+            &addrs(),
+            &UserAddress::from(wallet),
+            &[(0, &offer)],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            effects,
+            vec![SegmentEffects {
+                segment: 0,
+                effects: vec![TransactionEffect {
+                    address: "mn_addr_unshielded".to_string(),
+                    diff: vec![(
+                        TokenType::Native.to_wire_token_type(),
+                        format!("-{ONE_NIGHT}")
+                    )],
+                }],
+            }],
+            "the wallet's effects count the payment once"
+        );
+    }
+
+    /// `Payer.forward_from_wallet(NIGHT, 1)`: the root takes nothing in itself; the sub-call it drives
+    /// does. The wallet funds a callee's intake exactly as it funds a root's.
+    #[test]
+    fn a_real_sub_calls_intake_is_the_wallets_deficit() {
+        assert_eq!(
+            ledger_unshielded_deficits(&Transaction::Standard(real_call_tx("value_forward")))
+                .unwrap(),
+            vec![(NIGHT, 1_000_000, 0)]
+        );
+    }
+
+    /// `Vault.deposit_shielded(coin)`: the dapp's offer outputs a 1000-unit coin to the contract with
+    /// nothing to fund it, so the ledger reports the coin's value as the wallet's shielded deficit, and
+    /// spending a 1500-unit coin for it shows in the effects as 1000 out, once.
+    #[test]
+    fn a_real_shielded_deposit_is_a_shielded_deficit_funded_once() {
+        let color = ShieldedTokenType(HashOutput(
+            hex::decode("1ff34b30e33b5a3e69037149ba1c787bed7dfd25274594e1ec8b391ff29fac93")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ));
+        let base = real_call_tx("shielded");
+        let deficits = ledger_shielded_deficits(&Transaction::Standard(base.clone())).unwrap();
+        assert_eq!(deficits, vec![(color, 1000, 0)]);
+        assert!(ledger_unshielded_deficits(&Transaction::Standard(base))
+            .unwrap()
+            .is_empty());
+
+        let plan = plan_shielded_inputs(&[qci(color, 1500)], &[(color, 1000)]).unwrap();
+        let effects = plan_segment_effects(
+            &addrs(),
+            &UserAddress::from(wallet_vk()),
+            &[],
+            &[ShieldedSpendPlan {
+                segment: 0,
+                coins: plan.coins,
+                change: plan.change_by_token,
+            }],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            effects[0].effects,
+            vec![TransactionEffect {
+                address: "mn_shield_addr".to_string(),
+                diff: vec![(hex::encode(color.0 .0), "-1000".to_string())],
+            }]
+        );
+    }
+
+    /// Calls that move no value — a single call and a three-call tree — leave the ledger balanced
+    /// apart from fees: nothing for the wallet to fund or claim.
+    #[test]
+    fn real_calls_that_move_no_value_ask_nothing_of_the_wallet() {
+        for name in ["single", "composed"] {
+            let tx = Transaction::Standard(real_call_tx(name));
+            assert!(
+                ledger_unshielded_deficits(&tx).unwrap().is_empty(),
+                "{name}"
+            );
+            assert!(ledger_shielded_deficits(&tx).unwrap().is_empty(), "{name}");
+            let claims = surplus_claims(&tx, UserAddress::from(wallet_vk())).unwrap();
+            assert!(
+                claims.guaranteed.is_empty()
+                    && claims.fallible.is_empty()
+                    && claims.shielded.is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A real call tree that moves no value, its fees paid by a sponsor (`payFees: false`), needs
+    /// nothing from the wallet; anything it does need — the fee, or value to fund — makes it the
+    /// wallet's to balance.
+    #[test]
+    fn only_a_sponsored_transaction_that_moves_none_of_the_wallets_value_needs_nothing() {
+        let wallet = UserAddress::from(wallet_vk());
+        for name in ["single", "composed"] {
+            let tx = Transaction::Standard(real_call_tx(name));
+            assert!(!needs_the_wallet(&tx, wallet, false).unwrap(), "{name}");
+            assert!(
+                needs_the_wallet(&tx, wallet, true).unwrap(),
+                "{name}: the fee"
+            );
+        }
+        for name in ["value", "value_forward", "shielded"] {
+            let tx = Transaction::Standard(real_call_tx(name));
+            assert!(
+                needs_the_wallet(&tx, wallet, false).unwrap(),
+                "{name}: value to fund"
+            );
+        }
+    }
+
+    /// The wallet passes a sponsored transaction through exactly as the dapp proved it: the same bytes,
+    /// no movement in the effects the policy pass sees, and no signature — the signer finds no wallet
+    /// input to sign for, and the transaction still seals. The plan says so itself, so the caller can
+    /// tell its consumer without comparing bytes.
+    #[test]
+    fn a_sponsored_transaction_passes_through_unsigned_and_unchanged() {
+        let provider = MidnightSigner::mainnet()
+            .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+            .unwrap();
+        let base = real_call_tx("composed");
+        let mut original = Vec::new();
+        tagged_serialize(&Transaction::Standard(base.clone()), &mut original).unwrap();
+        let plan = BalancedPlan {
+            base,
+            contribution: None,
+            facts: CallFacts::default(),
+        };
+
+        assert_eq!(
+            plan.segment_effects("midnight:stagenet", &provider)
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            plan.contracts(&UserAddress::from(wallet_vk())).len(),
+            3,
+            "the policy still sees the whole call tree"
+        );
+
+        let plan = crate::ConnectorPlan::BalanceUnsealed(Box::new(plan));
+        assert!(
+            plan.passes_through(),
+            "the plan says the wallet adds nothing"
+        );
+        let bytes = plan
+            .authorize("midnight:stagenet", &provider, None)
+            .unwrap();
+        assert_eq!(bytes, original, "passed through unchanged");
+        assert_eq!(
+            hex::encode(&bytes),
+            include_str!("testdata/contract_calls/composed.tx.hex").trim()
+        );
+
+        let signer = MidnightSigner::mainnet();
+        let key = packed_signing_key(UNSHIELDED_SEED_HEX);
+        let signed = signer.sign_transaction(key.expose(), &bytes).unwrap();
+        assert!(signed.signature.is_empty(), "the wallet signs nothing");
+        let sealed = signer.encode_signed_transaction(&bytes, &signed).unwrap();
+        assert!(
+            sealed.starts_with(
+                b"midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):"
+            ),
+            "the passed-through transaction seals without the wallet"
+        );
+    }
+
+    /// Midnight stagenet's ledger parameters (`block { ledgerParameters }` on its indexer, block
+    /// 1054696): the fee prices and the time-to-dismiss bound its nodes admit transactions by — 2µs per
+    /// byte, at least 15ms.
+    fn stagenet_params() -> LedgerParameters {
+        let bytes =
+            hex::decode(include_str!("testdata/stagenet_ledger_params.hex").trim()).unwrap();
+        tagged_deserialize(&mut &bytes[..]).unwrap()
+    }
+
+    /// A real call with the wallet's funding offer, paid for by a generationless registration: the
+    /// offer's NIGHT input and change are guaranteed work, the registration adds no bytes to pay for it.
+    fn single_call_paid_by_registration() -> (TxProven, LedgerParameters) {
+        let params = stagenet_params();
+        let wallet = wallet_vk();
+        let reserve = night_pool_utxo(
+            &sender_vk_hex(),
+            50 * midnight_ledger::structure::STARS_PER_NIGHT,
+            9,
+            0,
+        );
+        let base = real_call_tx("single");
+        let (offer, selected) = build_unshielded_balancing_offer(
+            std::slice::from_ref(&reserve),
+            &mut Vec::new(),
+            &wallet,
+            "sender",
+            &[],
+            Vec::new(),
+            Some(&reserve),
+        )
+        .unwrap();
+        assert_eq!(selected.len(), 1);
+        let (seg_id, intent_in) = only_intent(&base);
+        let registration = DustActions {
+            spends: vec![].into(),
+            registrations: vec![DustRegistration {
+                allow_fee_payment: 1_000_000_000_000_000,
+                dust_address: Some(Sp::new(own_dust_address())),
+                night_key: wallet,
+                signature: None,
+            }]
+            .into(),
+            ctime: Timestamp::from_secs(2_000_000),
+        };
+        let tx = wrap_proven_standard(
+            &base,
+            seg_id,
+            assemble_proven_intent(&offer, None, &intent_in, Some(registration), intent_in.ttl),
+        );
+        (tx, params)
+    }
+
+    /// The mempool wall, on a real transaction: `Single.record` costs 6.3ms to check; the wallet's
+    /// NIGHT input and change, which a registration needs in the guaranteed section, add 9.5ms; and a
+    /// 3635-byte transaction may take at most stagenet's 15ms floor. The gate says so in the node's own
+    /// numbers, rather than "the fee is not covered".
+    #[test]
+    fn a_small_call_paid_for_by_registration_hits_the_mempool_wall() {
+        use midnight_base_crypto::cost_model::CostDuration;
+        let (tx, params) = single_call_paid_by_registration();
+        let verdict = fee_sizing::fee_gate(&tx, &params).unwrap();
+        let fee_sizing::FeeGate::TooCostlyForItsSize {
+            time_to_dismiss,
+            allowed,
+            size,
+        } = verdict
+        else {
+            panic!("the gate admits it: {verdict}");
+        };
+        assert_eq!(size, 3635);
+        assert_eq!(allowed, CostDuration::from_picoseconds(15_000_000_000));
+        let ms = time_to_dismiss.into_picoseconds() / 1_000_000;
+        assert!((15_800..15_900).contains(&ms), "{verdict}");
+        // The call alone fits with room to spare: it is the guaranteed NIGHT that does not.
+        let alone = Transaction::Standard(real_call_tx("single"))
+            .time_to_dismiss(&params)
+            .unwrap();
+        assert!(alone.into_picoseconds() < 7_000_000_000, "{alone:?}");
+    }
+
+    /// When the registration hits the wall and a DUST spend cannot be made either, the fee sizing says
+    /// why the registration failed — a wallet with no generated DUST cannot get such a transaction
+    /// past the mempool, and "the fee is not covered" would send its owner after more DUST.
+    #[test]
+    fn the_fee_sizing_reports_the_mempool_wall_not_a_shortfall() {
+        let params = stagenet_params();
+        let base = real_call_tx("single");
+        let (seg_id, intent_in) = only_intent(&base);
+        let reserve = night_pool_utxo(
+            &sender_vk_hex(),
+            50 * midnight_ledger::structure::STARS_PER_NIGHT,
+            9,
+            0,
+        );
+        let wallet = wallet_vk();
+        let pool = [reserve.clone()];
+        let inputs = BalancingInputs {
+            base: &base,
+            seg_id,
+            pool: &pool,
+            sender_vk: &wallet,
+            sender_addr: "sender",
+            guaranteed_deficits: &[],
+            outputs_in: &[],
+            fallible_deficits: &[],
+            tip_secs: 0,
+        };
+        let provider = MidnightSigner::mainnet()
+            .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+            .unwrap();
+        let scope = SyncCacheScope::default();
+        // Nothing listens at the indexer: the DUST-spend fallback cannot sync, as for a wallet whose
+        // DUST state is unreachable or empty.
+        macro_rules! ctx {
+            ($balancing:expr) => {
+                DustFeeContext {
+                    stx: &base,
+                    seg_id,
+                    intent_in: &intent_in,
+                    offer: &$balancing.offer,
+                    fallible_offer: None,
+                    selected: &$balancing.selected,
+                    dust_pk: own_dust_address(),
+                    night_vk: wallet.clone(),
+                    crypto_provider: &provider,
+                    dust_ctime: Timestamp::from_secs(1_000 + 30 * 24 * 3600),
+                    ledger_params: &params,
+                    indexer_url: "http://127.0.0.1:9",
+                    scope: &scope,
+                }
+            };
+        }
+        let walled = std::cell::Cell::new(false);
+        let e = balance_and_size_fee(
+            &inputs,
+            Some(&reserve),
+            |balancing| {
+                let sized = fee_sizing::size_registration_fee(&ctx!(balancing))?;
+                walled.set(matches!(sized, RegistrationSizing::Walled(_)));
+                Ok(sized)
+            },
+            |balancing| fee_sizing::size_spend_fee(&ctx!(balancing)),
+        )
+        .err()
+        .expect("neither a registration nor a DUST spend can pay")
+        .to_string();
+        assert!(walled.get(), "the registration hits the wall: {e}");
+        assert!(
+            e.starts_with("paying the DUST fee by registration: the node would refuse it at the mempool (OutsideTimeToDismiss)"),
+            "{e}"
+        );
+        assert!(e.contains("paying it with a DUST spend instead:"), "{e}");
+    }
+
+    /// A 10 NIGHT `deposit_unshielded` into a Passport account contract (the Midnight Passport
+    /// playground's), as OWS funded it on stagenet — one NIGHT input and its change in the guaranteed
+    /// section — with its DUST section left out.
+    fn funded_deposit_tx() -> TxProven {
+        let bytes =
+            hex::decode(include_str!("testdata/contract_calls/deposit_funded.tx.hex").trim())
+                .unwrap();
+        tagged_deserialize(&mut &bytes[..]).unwrap()
+    }
+
+    /// `tx` paying `fee_dust` with at least `min_spends` DUST spends from `notes`, mock-proven.
+    fn with_dust_section(
+        tx: &TxProven,
+        notes: &DustLocalState<InMemoryDB>,
+        fee_dust: u128,
+        min_spends: usize,
+    ) -> TxProven {
+        let Transaction::Standard(stx) = tx else {
+            unreachable!()
+        };
+        let (seg_id, mut intent) = only_intent(stx);
+        let plan = DustSpendPlan {
+            fee_dust,
+            min_spends,
+            dust_ctime: Timestamp::from_secs(1_000 + 30 * 24 * 3600),
+            intent_ttl: intent.ttl,
+            seg_id,
+            binding_commitment: intent.binding_commitment,
+        };
+        let section = MidnightSigner::mainnet()
+            .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+            .unwrap()
+            .mock_dust_spends(notes, &plan, &stx.network_id)
+            .unwrap();
+        intent.dust_actions = Some(Sp::new(section));
+        let mut stx = stx.clone();
+        stx.intents = stx.intents.insert(seg_id, intent);
+        Transaction::Standard(stx)
+    }
+
+    /// The wall one DUST note cannot clear. Paid by one spend, the deposit takes 15.1ms to check and its
+    /// 6.9kB may take 15ms, so the node refuses it whatever it pays, and a higher fee target spends the
+    /// same note again. A second spend clears it: its proof adds 3kB, which buys 6ms more, and costs
+    /// 2.3ms to check.
+    #[test]
+    fn a_second_dust_spend_clears_the_mempool_wall_one_cannot() {
+        use midnight_base_crypto::cost_model::CostDuration;
+        let params = stagenet_params();
+        let deposit = funded_deposit_tx();
+        let night = 1_000 * midnight_ledger::structure::STARS_PER_NIGHT;
+        let notes =
+            dust_state_with_notes(&[0x22; 32], &[night, night], Timestamp::from_secs(1_000));
+        let fee = 1_000_000_000_000_000;
+
+        let one = with_dust_section(&deposit, &notes, fee, 1);
+        let verdict = fee_sizing::fee_gate(&one, &params).unwrap();
+        let fee_sizing::FeeGate::TooCostlyForItsSize {
+            time_to_dismiss,
+            allowed,
+            size,
+        } = verdict
+        else {
+            panic!("the gate admits it: {verdict}");
+        };
+        assert_eq!(allowed, CostDuration::from_picoseconds(15_000_000_000));
+        let ms = time_to_dismiss.into_picoseconds() / 1_000_000;
+        assert!((15_100..15_200).contains(&ms), "{verdict}");
+        assert!((6_800..7_000).contains(&size), "{verdict}");
+
+        let two = with_dust_section(&deposit, &notes, fee, 2);
+        assert_eq!(
+            fee_sizing::fee_gate(&two, &params).unwrap(),
+            fee_sizing::FeeGate::Covered
+        );
+    }
+
+    /// Every contract-call transaction OWS funded on stagenet and the node admitted, as the chain holds
+    /// it, passes the gate the fee loop sizes against — under stagenet's own parameters. Each paid with
+    /// one DUST spend (two for the shielded deposit), whose proof bytes lift the bound a registration
+    /// cannot. Time to dismiss against what each size allows: single 8.6/15ms, composed 18.2/26.7ms,
+    /// value 20.3/21.9ms, value_forward 19.5/20.9ms, shielded 16.8/52.5ms — a wallet-funded call tree
+    /// sits within 10% of the wall, which is why the wallet spends no NIGHT the fee does not need.
+    #[test]
+    fn contract_call_transactions_the_node_admitted_pass_the_fee_gate() {
+        use transient_crypto::commitment::PureGeneratorPedersen;
+        let params = stagenet_params();
+        for (name, hex_str) in [
+            (
+                "single",
+                include_str!("testdata/contract_calls/single_landed.hex"),
+            ),
+            (
+                "composed",
+                include_str!("testdata/contract_calls/composed_landed.hex"),
+            ),
+            (
+                "value",
+                include_str!("testdata/contract_calls/value_landed.hex"),
+            ),
+            (
+                "value_forward",
+                include_str!("testdata/contract_calls/value_forward_landed.hex"),
+            ),
+            (
+                "shielded",
+                include_str!("testdata/contract_calls/shielded_landed.hex"),
+            ),
+        ] {
+            let bytes = hex::decode(hex_str.trim()).unwrap();
+            let tx: Transaction<MnSig, ProofMarker, PureGeneratorPedersen, InMemoryDB> =
+                tagged_deserialize(&mut &bytes[..]).unwrap();
+            assert_eq!(
+                fee_sizing::fee_gate(&tx, &params).unwrap(),
+                fee_sizing::FeeGate::Covered,
+                "{name}"
+            );
+        }
+    }
+
+    /// The coin reserved for a registration costs a guaranteed input and its change. When the fee is
+    /// paid by a DUST spend instead, planning drops it: on the real wallet-funded payment, funded from
+    /// a registered coin with an unregistered one reserved, it costs 3.4ms of time to dismiss — twice
+    /// the 1.6ms of headroom the landed transaction had, so keeping it would have been refused.
+    #[test]
+    fn a_reserved_coin_the_fee_does_not_use_costs_the_wall_headroom() {
+        let params = stagenet_params();
+        let wallet = wallet_vk();
+        let mut registered = night_pool_utxo(&sender_vk_hex(), 100_000_000, 1, 0);
+        registered.registered_for_dust_generation = true;
+        let reserve = night_pool_utxo(&sender_vk_hex(), 5_000_000, 2, 0);
+        let pool = vec![registered, reserve.clone()];
+        let base = real_call_tx("value");
+        let (seg_id, intent_in) = only_intent(&base);
+        let ttd = |reserve: Option<&UnshieldedUtxo>| {
+            let (offer, _) = build_unshielded_balancing_offer(
+                &pool,
+                &mut Vec::new(),
+                &wallet,
+                "sender",
+                &[(NIGHT, 1_000_000)],
+                Vec::new(),
+                reserve,
+            )
+            .unwrap();
+            let tx = wrap_proven_standard(
+                &base,
+                seg_id,
+                assemble_proven_intent(&offer, None, &intent_in, None, intent_in.ttl),
+            );
+            (offer.inputs.len(), tx.time_to_dismiss(&params).unwrap())
+        };
+        let (with_inputs, with) = ttd(Some(&reserve));
+        let (lean_inputs, lean) = ttd(None);
+        assert_eq!((with_inputs, lean_inputs), (2, 1));
+        let saved = with - lean;
+        assert!(
+            saved.into_picoseconds() > 3_000_000_000,
+            "the reserve costs {saved:?} of time to dismiss"
+        );
+    }
+
+    /// Midnight stagenet's ledger parameters at block 1568795, where a balanced call was refused with
+    /// ledger error 138 (`BalanceCheckOverspend`) because its DUST section paid too little.
+    fn refused_params() -> LedgerParameters {
+        let hex_str = include_str!("testdata/stagenet_ledger_params_1568795.hex");
+        tagged_deserialize(&mut &hex::decode(hex_str.trim()).unwrap()[..]).unwrap()
+    }
+
+    type StxProven = StandardTransaction<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>;
+    type TxSealed = Transaction<
+        MnSig,
+        ProofMarker,
+        transient_crypto::commitment::PureGeneratorPedersen,
+        InMemoryDB,
+    >;
+
+    const SPEND_CTIME: Timestamp = Timestamp::from_secs(1_000 + 30 * 24 * 3600);
+    /// 10^12 specks, the unit of the fees below.
+    const T: u128 = 1_000_000_000_000;
+
+    /// DUST notes worth `dust` specks each, generated to their cap, so their value no longer moves.
+    fn capped_notes(dust: &[u128]) -> DustLocalState<InMemoryDB> {
+        let ratio = INITIAL_DUST_PARAMETERS.night_dust_ratio as u128;
+        let night: Vec<u128> = dust.iter().map(|d| d / ratio).collect();
+        dust_state_with_notes(&[0x22; 32], &night, Timestamp::from_secs(1_000))
+    }
+
+    /// The `single` call with `inputs` NIGHT coins of the wallet spent beside it. With one, a first
+    /// section sized like a registration covers the call's fee by 0.8%, and by 0.3% once it is signed
+    /// and sealed, where it should have 25% to spare.
+    fn call_spending_night(inputs: u8) -> (StxProven, UnshieldedOffer<MnSig, InMemoryDB>) {
+        let pool: Vec<_> = (1..=inputs)
+            .map(|i| night_pool_utxo(&sender_vk_hex(), 1_000_000, i, 0))
+            .collect();
+        let (offer, selected) = build_unshielded_balancing_offer(
+            &pool,
+            &mut Vec::new(),
+            &wallet_vk(),
+            "sender",
+            &[(NIGHT, 1_000_000 * inputs as u128)],
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.len(), inputs as usize);
+        (real_call_tx("single"), offer)
+    }
+
+    /// Size a DUST spend for `base`, funded by `offer` in its first intent, from the wallet's `notes`.
+    fn size_spend(
+        base: &StxProven,
+        offer: &UnshieldedOffer<MnSig, InMemoryDB>,
+        notes: &DustLocalState<InMemoryDB>,
+        params: &LedgerParameters,
+    ) -> Result<DustSpendPlan, std::io::Error> {
+        let (seg_id, intent_in) = first_intent(base);
+        let provider = MidnightSigner::mainnet()
+            .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+            .unwrap();
+        fee_sizing::size_spend_from(
+            &DustFeeContext {
+                stx: base,
+                seg_id,
+                intent_in: &intent_in,
+                offer,
+                fallible_offer: None,
+                selected: &[],
+                dust_pk: own_dust_address(),
+                night_vk: wallet_vk(),
+                crypto_provider: &provider,
+                dust_ctime: SPEND_CTIME,
+                ledger_params: params,
+                indexer_url: "http://127.0.0.1:9",
+                scope: &SyncCacheScope::default(),
+            },
+            notes,
+            params,
+            SPEND_CTIME,
+        )
+    }
+
+    fn first_intent(
+        base: &StxProven,
+    ) -> (
+        u16,
+        Intent<MnSig, ProofMarker, PedersenRandomness, InMemoryDB>,
+    ) {
+        let (seg, intent) = base
+            .intents
+            .iter()
+            .map(|pair| (*pair.deref().0.deref(), pair.deref().1.deref().clone()))
+            .min_by_key(|(seg, _)| *seg)
+            .unwrap();
+        (seg, intent)
+    }
+
+    /// [`size_spend`], and the transaction the node charges: the section spliced in, every NIGHT input
+    /// signed for, sealed — through the signer's own sign and seal.
+    fn size_and_seal(
+        base: &StxProven,
+        offer: &UnshieldedOffer<MnSig, InMemoryDB>,
+        notes: &DustLocalState<InMemoryDB>,
+        params: &LedgerParameters,
+    ) -> Result<(DustSpendPlan, TxSealed), std::io::Error> {
+        let plan = size_spend(base, offer, notes, params)?;
+        let (seg_id, intent_in) = first_intent(base);
+        let section = MidnightSigner::mainnet()
+            .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+            .unwrap()
+            .mock_dust_spends(notes, &plan, &base.network_id)
+            .unwrap();
+        let tx = wrap_proven_standard(
+            base,
+            seg_id,
+            assemble_proven_intent(offer, None, &intent_in, Some(section), plan.intent_ttl),
+        );
+        Ok((plan, sign_and_seal(&tx)))
+    }
+
+    /// `tx` as the wallet submits it, through the signer's own sign and seal.
+    fn sign_and_seal(tx: &TxProven) -> TxSealed {
+        let mut bytes = Vec::new();
+        tagged_serialize(tx, &mut bytes).unwrap();
+        let signer = MidnightSigner::mainnet();
+        let key = packed_signing_key(UNSHIELDED_SEED_HEX);
+        let signed = signer.sign_transaction(key.expose(), &bytes).unwrap();
+        let sealed = signer.encode_signed_transaction(&bytes, &signed).unwrap();
+        tagged_deserialize(&mut &sealed[..]).unwrap()
+    }
+
+    /// `paid` is `due`, neither less nor a multiple of it. Sealing is random, and a field element that
+    /// encodes a byte shorter moves the fee by about 0.002%, hence the tolerance.
+    fn assert_pays(paid: u128, due: u128, what: &str) {
+        assert!(
+            paid.abs_diff(due) < due / 1_000,
+            "{what}: pays {paid}, should pay {due}"
+        );
+    }
+
+    /// The section pays the margined fee of the signed and sealed transaction it is in. Two inputs have
+    /// two signatures, which the transaction would store once if they were equal. With ten, a first
+    /// target sized like a registration would pay far more than the margin; that call is far over the
+    /// mempool wall, lifted here.
+    #[test]
+    fn a_dust_spend_pays_the_margined_fee_of_the_signed_and_sealed_transaction() {
+        let mut lifted = refused_params();
+        lifted.limits.min_time_to_dismiss = lifted.limits.min_time_to_dismiss * 100usize;
+        for (inputs, params) in [(1, refused_params()), (2, refused_params()), (10, lifted)] {
+            let (base, offer) = call_spending_night(inputs);
+            let notes = capped_notes(&[5_000 * T, 5_000 * T]);
+            let (plan, sealed) = size_and_seal(&base, &offer, &notes, &params).unwrap();
+            let margined = sealed.fees_with_margin(&params, 5).unwrap();
+            assert_pays(plan.fee_dust, margined, &format!("{inputs} inputs"));
+        }
+    }
+
+    /// The signatures the wallet still owes are counted wherever they go: on a NIGHT input in a fallible
+    /// offer, and on a registration the dapp's transaction carries.
+    #[test]
+    fn a_dust_spend_counts_the_signatures_in_fallible_offers_and_carried_registrations() {
+        let params = refused_params();
+        let (base, night) = call_spending_night(1);
+        let empty = UnshieldedOffer {
+            inputs: vec![].into(),
+            outputs: vec![].into(),
+            signatures: vec![].into(),
+        };
+        let (seg, mut intent) = first_intent(&base);
+        intent.fallible_unshielded_offer = Some(Sp::new(night.clone()));
+        let mut fallible = base.clone();
+        fallible.intents = base.intents.insert(seg, intent);
+
+        let mut registration = dust_fee_registration(&wallet_vk());
+        registration.registrations = registration
+            .registrations
+            .iter_deref()
+            .cloned()
+            .map(|reg| DustRegistration {
+                allow_fee_payment: 0,
+                ..reg
+            })
+            .collect();
+        let mut carrier = empty_intent_skeleton();
+        carrier.dust_actions = Some(Sp::new(registration));
+        let mut carried = base.clone();
+        carried.intents = base.intents.insert(seg + 1, carrier);
+
+        for (what, base, offer) in [
+            ("fallible offer", fallible, &empty),
+            ("carried registration", carried, &night),
+        ] {
+            let notes = capped_notes(&[5_000 * T, 5_000 * T]);
+            let (plan, sealed) = size_and_seal(&base, offer, &notes, &params).unwrap();
+            assert_pays(
+                plan.fee_dust,
+                sealed.fees_with_margin(&params, 5).unwrap(),
+                what,
+            );
+        }
+    }
+
+    /// The fee of the signed and sealed `single` call with one NIGHT input and one DUST spend, and of
+    /// the same transaction unsigned and unsealed.
+    fn fees_of_one_spend(params: &LedgerParameters) -> (u128, u128) {
+        let (base, offer) = call_spending_night(1);
+        let notes = capped_notes(&[5_000 * T]);
+        let (plan, sealed) = size_and_seal(&base, &offer, &notes, params).unwrap();
+        let (seg_id, intent_in) = first_intent(&base);
+        let unsigned = wrap_proven_standard(
+            &base,
+            seg_id,
+            assemble_proven_intent(&offer, None, &intent_in, None, plan.intent_ttl),
+        );
+        let unsigned = with_dust_section(&unsigned, &notes, plan.fee_dust, 1);
+        (
+            sealed.fees(params, false).unwrap(),
+            unsigned.fees(params, false).unwrap(),
+        )
+    }
+
+    /// A wallet that can pay the fee but not its margin is not refused: its note pays its whole value.
+    #[test]
+    fn a_wallet_short_of_the_margin_pays_its_whole_note() {
+        let params = refused_params();
+        let (fee, _) = fees_of_one_spend(&params);
+        let (base, offer) = call_spending_night(1);
+        let ratio = INITIAL_DUST_PARAMETERS.night_dust_ratio as u128;
+        for held in [fee / 100 * 101, fee / 100 * 120] {
+            let held = held / ratio * ratio;
+            let (plan, sealed) =
+                size_and_seal(&base, &offer, &capped_notes(&[held]), &params).unwrap();
+            assert_eq!(plan.fee_dust, held);
+            assert_eq!(
+                fee_sizing::fee_gate(&sealed, &params).unwrap(),
+                fee_sizing::FeeGate::Covered
+            );
+        }
+    }
+
+    /// The whole value is that of the notes the signer spends, so the sizing has to count them in its
+    /// order: with unequal notes, any other order gives another sum.
+    #[test]
+    fn a_wallet_short_of_the_margin_pays_the_notes_the_signer_spends() {
+        let params = refused_params();
+        let (base, offer) = call_spending_night(1);
+        let ratio = INITIAL_DUST_PARAMETERS.night_dust_ratio as u128;
+        // Two notes cover the fee, all three are short of the margined fee, and the smallest is not one
+        // of the two. The state walks its notes by a hash of each, so an arrangement is picked by its walk.
+        let [first, second, third] = [130, 110, 40].map(|note| note * T / ratio * ratio);
+        let notes = [
+            [first, second, third],
+            [first, third, second],
+            [second, first, third],
+            [second, third, first],
+            [third, first, second],
+            [third, second, first],
+        ]
+        .map(|held| capped_notes(&held))
+        .into_iter()
+        .find(|notes| notes.utxos().last().unwrap().initial_value == third)
+        .expect("an arrangement that ends with the smallest note");
+        let (plan, sealed) = size_and_seal(&base, &offer, &notes, &params).unwrap();
+        assert_eq!(plan.fee_dust, first + second);
+        assert_eq!(
+            fee_sizing::fee_gate(&sealed, &params).unwrap(),
+            fee_sizing::FeeGate::Covered
+        );
+    }
+
+    /// Paying the whole note can take another byte of the transaction, so it is priced again. The
+    /// payment's encoding grows at 2^48. Here the fee is half a byte's cost under that, the note just over
+    /// it, and the fee of the longer payment half a byte's cost over: the fee is kept. Sealing can drop a
+    /// byte and make the note enough, so this counts most of several runs.
+    #[test]
+    fn a_whole_note_whose_payment_costs_more_than_it_adds_is_left() {
+        let mut params = refused_params();
+        let (base, offer) = call_spending_night(1);
+        // The fee measured below has a margined payment, so it already has the longer encoding.
+        let target = (1u128 << 48) + 5_000_000_000;
+        let longest =
+            |params: &LedgerParameters| (0..5).map(|_| fees_of_one_spend(params).0).max().unwrap();
+        // Twice: the first pass is what moves the margined payment to the longer encoding.
+        for _ in 0..2 {
+            params.fee_prices.overall_price = params.fee_prices.overall_price
+                * midnight_base_crypto::cost_model::FixedPoint::from(
+                    target as f64 / longest(&params) as f64,
+                );
+        }
+        let fee = longest(&params);
+        assert!(fee.abs_diff(target) < 3_000_000_000, "{fee} {target}");
+        let ratio = INITIAL_DUST_PARAMETERS.night_dust_ratio as u128;
+        let held = (1u128 << 48).div_ceil(ratio) * ratio;
+        let kept = (0..15)
+            .filter(|_| {
+                let plan = size_spend(&base, &offer, &capped_notes(&[held]), &params).unwrap();
+                plan.fee_dust < 1 << 48
+            })
+            .count();
+        assert!(kept > 7, "kept the fee in {kept} of 15 runs");
+    }
+
+    /// Between the fee of the unsealed transaction and of the signed and sealed one, the node would
+    /// refuse the wallet whatever it does: it is refused before proving, as a shortfall.
+    #[test]
+    fn a_wallet_short_of_the_sealed_fee_is_refused_before_proving() {
+        let params = refused_params();
+        let (sealed, unsealed) = fees_of_one_spend(&params);
+        assert!(unsealed < sealed);
+        let (base, offer) = call_spending_night(1);
+        let notes = capped_notes(&[(sealed + unsealed) / 2]);
+        let e = size_spend(&base, &offer, &notes, &params)
+            .err()
+            .expect("the sealed fee is more than the wallet holds")
+            .to_string();
+        assert!(e.contains("insufficient DUST"), "{e}");
+    }
+
+    /// Each DUST spend adds to the fee, so a wallet of small notes climbs one note at a time: it reaches
+    /// the margin when its notes carry it and the rounds last, and otherwise pays with the whole value of
+    /// the notes the fee needs, not with all it holds.
+    #[test]
+    fn a_wallet_of_many_small_notes_pays_what_is_needed() {
+        let params = refused_params();
+        let (base, offer) = call_spending_night(1);
+        for (note, margin) in [(120, true), (105, true), (100, false)] {
+            let notes = capped_notes(&[note * T; 40]);
+            let (plan, sealed) = size_and_seal(&base, &offer, &notes, &params).unwrap();
+            let due = if margin {
+                sealed.fees_with_margin(&params, 5).unwrap()
+            } else {
+                // The notes the fee needs, whole.
+                sealed.fees(&params, false).unwrap().div_ceil(note * T) * (note * T)
+            };
+            assert_pays(plan.fee_dust, due, &format!("40 notes of {note}"));
+        }
+        assert_eq!(fee_sizing::spend_rounds(40), 48);
+        assert_eq!(fee_sizing::spend_rounds(1_000), 64, "it ends");
+    }
+
+    /// DUST that another party already put in the transaction is not the wallet's to pay again, whether
+    /// it covers part of the fee or all of it and more.
+    #[test]
+    fn the_wallet_pays_what_a_sponsor_leaves() {
+        let params = refused_params();
+        let (mut base, offer) = call_spending_night(1);
+        let (seg, _) = first_intent(&base);
+        let alone = base.clone();
+        let sponsors = capped_notes(&[5_000 * T]);
+        for sponsored in [100 * T, 4_000 * T] {
+            let section = MidnightSigner::mainnet()
+                .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+                .unwrap()
+                .mock_dust_spends(
+                    &sponsors,
+                    &DustSpendPlan {
+                        fee_dust: sponsored,
+                        min_spends: 1,
+                        dust_ctime: SPEND_CTIME,
+                        intent_ttl: SPEND_CTIME,
+                        seg_id: seg + 1,
+                        binding_commitment: Default::default(),
+                    },
+                    &alone.network_id,
+                )
+                .unwrap();
+            let mut sponsor = empty_intent_skeleton();
+            sponsor.dust_actions = Some(Sp::new(section));
+            base.intents = alone.intents.insert(seg + 1, sponsor);
+            // The wallet's own notes are distinct from the sponsor's.
+            let notes = capped_notes(&[4_000 * T]);
+            let (plan, sealed) = size_and_seal(&base, &offer, &notes, &params).unwrap();
+            let margined = sealed.fees_with_margin(&params, 5).unwrap();
+            let due = margined.saturating_sub(sponsored);
+            if due == 0 {
+                assert_eq!(plan.fee_dust, 1, "the sponsor covers everything");
+            } else {
+                assert_pays(plan.fee_dust, due, "beside a sponsor");
+            }
+        }
+    }
+
+    /// A transaction the node refuses for its size gets another spend, and the section that clears the
+    /// wall pays the margin too. Without another note to spend, the refusal says so.
+    #[test]
+    fn a_section_grown_past_the_mempool_wall_pays_the_margin_or_says_what_it_lacks() {
+        let params = stagenet_params();
+        let Transaction::Standard(deposit) = funded_deposit_tx() else {
+            unreachable!()
+        };
+        let offer = first_intent(&deposit)
+            .1
+            .guaranteed_unshielded_offer
+            .unwrap()
+            .deref()
+            .clone();
+        let notes = capped_notes(&[5_000 * T, 5_000 * T]);
+        let plan = size_spend(&deposit, &offer, &notes, &params).unwrap();
+        assert_eq!(plan.min_spends, 2);
+        let tx = with_dust_section(
+            &Transaction::Standard(deposit.clone()),
+            &notes,
+            plan.fee_dust,
+            plan.min_spends,
+        );
+        let Transaction::Standard(stx) = &tx else {
+            unreachable!()
+        };
+        let charged = Transaction::Standard(fee_sizing::with_placeholder_signatures(stx))
+            .seal(<rand::rngs::StdRng as rand::SeedableRng>::from_entropy());
+        assert_pays(
+            plan.fee_dust,
+            charged.fees_with_margin(&params, 5).unwrap(),
+            "two spends",
+        );
+
+        let e = size_spend(&deposit, &offer, &capped_notes(&[5_000 * T]), &params)
+            .err()
+            .expect("one note cannot clear the wall")
+            .to_string();
+        assert!(e.contains("OutsideTimeToDismiss"), "{e}");
+        assert!(e.contains("2 DUST spends are needed"), "{e}");
+    }
+
+    /// A transaction that no DUST can balance is not reported as a wallet short of DUST.
+    #[test]
+    fn a_transaction_no_dust_can_balance_ends_the_climb() {
+        let params = refused_params();
+        let (_, offer) = call_spending_night(1);
+        let e = size_spend(
+            &real_call_tx("shielded"),
+            &offer,
+            &capped_notes(&[5_000 * T]),
+            &params,
+        )
+        .err()
+        .expect("the call's shielded value is not funded")
+        .to_string();
+        assert!(
+            e.contains("no DUST section paid for this transaction in 9 rounds"),
+            "{e}"
+        );
+    }
+
+    /// A registration is sized from a placeholder with the registration's own shape, so the smallest one
+    /// the sizing accepts still pays well over the fee of the signed and sealed transaction: accepting it
+    /// on the bare unsigned fee costs it none of its margin.
+    #[test]
+    fn the_smallest_registration_accepted_keeps_a_margin_once_signed_and_sealed() {
+        let mut params = refused_params();
+        // One NIGHT input and a call this small sit under the mempool wall whatever they pay.
+        params.limits.min_time_to_dismiss = params.limits.min_time_to_dismiss * 100usize;
+        let base = real_call_tx("single");
+        let (seg_id, intent_in) = only_intent(&base);
+        let provider = MidnightSigner::mainnet()
+            .crypto_provider(&packed_signing_key(UNSHIELDED_SEED_HEX))
+            .unwrap();
+        // The coin's DUST is capped at its value times a ratio, so its value sets what it can pay.
+        let size = |value: u128| {
+            let coin = night_pool_utxo(&sender_vk_hex(), value, 1, 0);
+            let (offer, selected) = build_unshielded_balancing_offer(
+                std::slice::from_ref(&coin),
+                &mut Vec::new(),
+                &wallet_vk(),
+                "sender",
+                &[(NIGHT, value)],
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            let sized = fee_sizing::size_registration_fee(&DustFeeContext {
+                stx: &base,
+                seg_id,
+                intent_in: &intent_in,
+                offer: &offer,
+                fallible_offer: None,
+                selected: &selected,
+                dust_pk: own_dust_address(),
+                night_vk: wallet_vk(),
+                crypto_provider: &provider,
+                dust_ctime: SPEND_CTIME,
+                ledger_params: &params,
+                indexer_url: "http://127.0.0.1:9",
+                scope: &SyncCacheScope::default(),
+            })
+            .unwrap();
+            match sized {
+                RegistrationSizing::Pays(fee) => Some((offer, fee)),
+                RegistrationSizing::NotEnoughDust => None,
+                RegistrationSizing::Walled(refused) => panic!("{refused}"),
+            }
+        };
+        let (mut refused, mut accepted) = (1u128, 1_000_000_000u128);
+        while accepted - refused > 1 {
+            let value = (accepted + refused) / 2;
+            match size(value) {
+                Some(_) => accepted = value,
+                None => refused = value,
+            }
+        }
+        let (offer, fee) = size(accepted).expect("accepted above");
+        let allow = fee
+            .dust_actions
+            .registrations
+            .iter_deref()
+            .next()
+            .unwrap()
+            .allow_fee_payment;
+        let sealed = sign_and_seal(&wrap_proven_standard(
+            &base,
+            seg_id,
+            assemble_proven_intent(
+                &offer,
+                None,
+                &intent_in,
+                Some(fee.dust_actions),
+                fee.intent_ttl,
+            ),
+        ));
+        let charged = sealed.fees(&params, true).unwrap();
+        assert!(
+            allow > charged / 100 * 115,
+            "allows {allow}, the node charges {charged}"
         );
     }
 }
