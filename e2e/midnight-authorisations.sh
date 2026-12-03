@@ -7,7 +7,8 @@
 #   A. MIP-0013, on a contract of ours gated by it (authorisations/contracts/gated.compact)
 #        A1 the owner signs set_note, and the call lands
 #        A2 a token under a policy signs set_note, and the call lands
-#        A3 the policy refuses: over its limit, the same call re-typed to hide the amount, another circuit
+#        A3 the policy refuses: over its limit, the same call re-typed to hide the amount; OWS denies a
+#           tag that no policy of the token lists: another circuit, and this one under another policy
 #        A4 the circuit refuses: an argument changed after signing, a signature used twice; the same
 #           signature, called as signed, lands
 #        A5 OWS refuses another contract and another network, for the owner and the token alike
@@ -16,7 +17,8 @@
 #        B1 the owner signs a grant request with a key bound to the account, and the grant is issued
 #        B2 a token with a per-call limit signs a withdrawal under the grant, and it lands
 #        B3 the policy refuses a withdrawal over the limit, and a grant request
-#        B4 OWS refuses a withdrawal re-typed to hide the amount before any policy runs, for the owner too
+#        B4 OWS refuses, for the owner too and before any policy runs: a withdrawal re-typed to hide the
+#           amount, a grant operation it holds no types of, and a circuit of the account's devices
 #        B5 the contract refuses what the owner signed: a withdrawal above the grant's own per-call cap, and
 #           one that with B2's would pass its cumulative cap
 #      The withdrawal is unshielded; a shielded one is only signed, under the owner's passphrase.
@@ -122,18 +124,19 @@ harness() { (cd "$HARNESS" && OWS_PASSPHRASE="$PASS" bun src/cli.ts "$@"); }
 # The OWS under test: its own home, so no wallet, policy or key of yours is touched.
 ows() { HOME="$RUN/ows-home" "$OWS" "$@"; }
 
-# bound_wallet <name> <contract> → a key-only wallet bound to the contract; prints its public key
+# bound_wallet <name> <contract> [scheme] → a key-only wallet bound to the contract and made for the
+# scheme, MIP-0033's without one; prints its public key
 bound_wallet() {
-  ows wallet create --name "$1" --key jubjub --bind "$CHAIN:$2" >&2 || return 1
+  ows wallet create --name "$1" --key jubjub --bind "$CHAIN:$2" ${3:+--scheme "$3"} >&2 || return 1
   ows wallet list --json | python3 -c '
 import json,sys
 print(next(w["key"]["public_key"] for w in json.load(sys.stdin) if w["name"]==sys.argv[1]))' "$1"
 }
-# token <wallet> → prints an agent token for it, under the policy; fails without one, since an empty
-# credential is the owner's passphrase
+# token <wallet> <policy> → prints an agent token for it, under the policy; fails without one, since an
+# empty credential is the owner's passphrase
 token() {
   local made
-  made="$(OWS_PASSPHRASE="" ows key create --name "$1" --wallet "$1" --policy ows-e2e-auth 2>"$RUN/stderr" </dev/null |
+  made="$(OWS_PASSPHRASE="" ows key create --name "$1" --wallet "$1" --policy "$2" 2>"$RUN/stderr" </dev/null |
     grep -oE 'ows_key_[A-Za-z0-9_.-]+' | head -1)"
   [ -n "$made" ] && printf '%s\n' "$made"
 }
@@ -169,21 +172,27 @@ circuit_refuses() {
   else fail "$label: expected the circuit to refuse with '$assertion' (exit $rc): $(printf '%s' "$said" | tail -2)"; fi
 }
 
-cat >"$RUN/policy.json" <<JSON
-{"id":"ows-e2e-auth","name":"ows-e2e-auth","version":1,"created_at":"2026-12-02T00:00:00Z","action":"deny",
- "rules":[{"type":"allowed_chains","chain_ids":["$CHAIN"]}],
+# One script for both policies. ows-e2e-listed also lists the tag of the gated contract's circuit, whose
+# types OWS does not hold: without that a token signs it under no script.
+policy() {  # policy <id> [rule]
+  cat >"$RUN/$1.json" <<JSON
+{"id":"$1","name":"$1","version":1,"created_at":"2026-12-02T00:00:00Z","action":"deny",
+ "rules":[{"type":"allowed_chains","chain_ids":["$CHAIN"]}${2:+,$2}],
  "executable":"$HARNESS/policy.py","config":{"max_amount":"$LIMIT"}}
 JSON
-ows policy create --file "$RUN/policy.json" >/dev/null || exit 1
+  ows policy create --file "$RUN/$1.json" >/dev/null
+}
+policy ows-e2e-auth || exit 1
+policy ows-e2e-listed '{"type":"allowed_typed_data_domains","domains":["midnight:account:auth:v1:set_note"]}' || exit 1
 
 # ═══ A. MIP-0013: a contract gated by an authorisation ═════════════════════════════════════════
 if part A; then
   say "A. A contract of ours, gated by MIP-0013"
   step "A deploy it, bind a key-only wallet to it and register the wallet's key" \
-    "ows wallet create --name gated --key jubjub --bind $CHAIN:<contract>"
+    "ows wallet create --name gated --key jubjub --bind $CHAIN:<contract> --scheme midnight:account:auth:v1"
   GATED="$(harness gated-deploy)" || abort "A could not deploy the gated contract"
-  KEY="$(bound_wallet gated "$GATED")" && harness gated-register "$GATED" "$KEY" >/dev/null || abort "A could not register the key"
-  T="$(token gated)" || abort "A no token: $(cat "$RUN/stderr")"
+  KEY="$(bound_wallet gated "$GATED" midnight:account:auth:v1)" && harness gated-register "$GATED" "$KEY" >/dev/null || abort "A could not register the key"
+  T="$(token gated ows-e2e-listed)" || abort "A no token: $(cat "$RUN/stderr")"
   note "contract $GATED   key ${KEY:0:8}…   policy: at most $LIMIT per call"
 
   lands() {  # lands <label> <amount> <auth_nonce after>: the call as OWS signed it
@@ -207,7 +216,10 @@ if part A; then
   harness retype "$RUN/A3.json" 1 >"$RUN/A3-retyped.json"
   sign gated "$T" "$RUN/A3-retyped.json"; expect_refused "A3 re-typed" "amount 400000, at most $LIMIT"
   sed 's/"set_note"/"register_key"/' "$RUN/A3.json" >"$RUN/A3-circuit.json"
-  sign gated "$T" "$RUN/A3-circuit.json"; expect_refused "A3 another circuit" "register_key is not what this token is for"
+  sign gated "$T" "$RUN/A3-circuit.json"; expect_refused "A3 another circuit" "lists its tag in allowed_typed_data_domains"
+  UNLISTED="$(token gated ows-e2e-auth)" || abort "A3 no token: $(cat "$RUN/stderr")"
+  harness gated-request "$GATED" 1 >"$RUN/A3-unlisted.json"
+  sign gated "$UNLISTED" "$RUN/A3-unlisted.json"; expect_refused "A3 under a policy that lists no tag" "lists its tag in allowed_typed_data_domains"
 
   step "A4 a signed 200000 called with 200001, A2's signature again, then the 200000 as signed" "bun src/cli.ts gated-call …"
   authorised A4 "$T" api_key 200000
@@ -233,7 +245,7 @@ if part B; then
     "ows wallet create --name treasury-agent --key jubjub --bind $CHAIN:<account>"
   ACCOUNT="$(harness passport-create "$P")" || abort "B1 could not create the Passport"
   bound_wallet treasury-agent "$ACCOUNT" >/dev/null || abort "B1 could not create the grant key"
-  T="$(token treasury-agent)" || abort "B1 no token: $(cat "$RUN/stderr")"
+  T="$(token treasury-agent ows-e2e-auth)" || abort "B1 no token: $(cat "$RUN/stderr")"
   harness grant-draft "$P" >"$RUN/grant.json"
   step "B1 OWS completes and signs the grant request; the account's owner checks it and issues the grant" \
     "OWS_PASSPHRASE= ows sign message --wallet treasury-agent --chain $CHAIN --typed-data grant.json"
@@ -269,6 +281,17 @@ if part B; then
   done
   if sign treasury-agent "" "$RUN/B4.json"; then pass "B4 the same shielded withdrawal in its own types is signed"
   else fail "B4 the honest shielded withdrawal: $OUT"; fi
+
+  step "B4 the grant key asked for an operation OWS holds no types of, and for the account's own circuits" \
+    "ows sign message --wallet treasury-agent --typed-data B4-unknown.json"
+  sed 's/"withdraw_unshielded"/"withdraw_unshielded_ct"/' "$RUN/B3.json" >"$RUN/B4-unknown.json"
+  printf '{"scheme":"midnight:account:auth:v1","account":"%s","circuit":"add_device","args":[{"type":"Bytes<32>","value":"%s"}],"witnesses":[],"authNonce":"0"}' \
+    "$ACCOUNT" "$(printf '99%.0s' {1..32})" >"$RUN/B4-device.json"
+  for who in owner token; do
+    [ $who = owner ] && credential="" || credential="$T"
+    sign treasury-agent "$credential" "$RUN/B4-unknown.json"; expect_refused "B4 withdraw_unshielded_ct, $who" "expected a grant operation OWS holds the types of"
+    sign treasury-agent "$credential" "$RUN/B4-device.json"; expect_refused "B4 add_device, $who" "the one scheme the wallet's key was made for"
+  done
 
   # The circuit opens the grant's spent commitment between the two caps, so the second refusal also
   # shows that the harness opened it with what B2 spent.
